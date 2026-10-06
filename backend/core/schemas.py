@@ -421,6 +421,18 @@ class ChatRequest(BaseModel):
     task_type: Optional[str] = None
     agent_mode: Optional[bool] = False
     file_ids: Optional[List[str]] = None
+    attachment_ids: Optional[List[str]] = None
+
+    @property
+    def all_attachment_ids(self) -> List[str]:
+        ids = []
+        if self.attachment_ids:
+            ids.extend(self.attachment_ids)
+        if self.file_ids:
+            for fid in self.file_ids:
+                if fid not in ids:
+                    ids.append(fid)
+        return ids
 
     @field_validator("message", mode="before")
     @classmethod
@@ -456,4 +468,36 @@ class ToolExecuteRequest(BaseModel):
 class ToolConfirmRequest(BaseModel):
     confirmation_token: str
     conversation_id: Optional[str] = None
+
+
+# ── Document Processing Schemas (Task 1.17 Foundation) ───────────────────────
+class ProcessFileRequest(BaseModel):
+    force: bool = Field(False, description="Force re-processing even if already completed.")
+
+
+class DocumentProcessingResponseData(BaseModel):
+    file_id: str
+    processing_status: str
+    detected_file_type: str = ""
+    page_count: int = 0
+    character_count: int = 0
+    word_count: int = 0
+    extracted_text_size: int = 0
+    processing_version: str = "1.0.0"
+    processing_started_at: Optional[str] = None
+    processing_completed_at: Optional[str] = None
+    processing_error: Optional[str] = None
+
+
+class ExtractedContentResponseData(BaseModel):
+    file_id: str
+    processing_status: str
+    detected_file_type: str
+    text: str
+    offset: int = 0
+    length: int = 0
+    total_characters: int = 0
+    has_more: bool = False
+    page_count: int = 0
+    word_count: int = 0
 

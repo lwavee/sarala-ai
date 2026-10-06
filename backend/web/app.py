@@ -8,7 +8,7 @@ import io
 import urllib.parse
 from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Query, HTTPException, Header, Body, UploadFile, File, Form, Depends, Request, Response
+from fastapi import FastAPI, Query, HTTPException, Header, Body, UploadFile, File, Form, Depends, Request, Response, status
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,7 +19,14 @@ from core.logger import logger
 from core.admin_service import admin_service
 from core.supabase_client import supabase_manager
 from core.mongodb_client import mongodb_manager
-from core.auth import CurrentUser, get_current_user, get_current_user_optional, get_current_admin
+from core.auth import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_optional,
+    get_current_admin,
+    verify_auth_token,
+    get_or_create_profile,
+)
 from core.services import (
     profile_service,
     preferences_service,
@@ -30,6 +37,7 @@ from core.services import (
     memory_extraction_service,
     user_file_service,
     file_storage_service,
+    document_processing_service,
 )
 from core.services.file_storage_service import validate_file_content, sanitize_filename
 from voice.natural_voice import natural_voice_manager, clean_text_for_synthesis
@@ -121,6 +129,9 @@ from core.schemas import (
     ChatRequest,
     ToolExecuteRequest,
     ToolConfirmRequest,
+    ProcessFileRequest,
+    DocumentProcessingResponseData,
+    ExtractedContentResponseData,
 )
 
 class TrainingItemRequest(BaseModel):
@@ -979,16 +990,51 @@ async def get_file_metadata(
 @app.get("/api/files/{file_id}/content")
 async def download_file(
     file_id: str,
-    current_user: CurrentUser = Depends(get_current_user),
+    format: Optional[str] = Query(None),
+    token: Optional[str] = Query(None),
+    current_user: Optional[CurrentUser] = Depends(get_current_user_optional),
 ):
     """
     Downloads or streams file content.
     Enforces authorization: User must own the file.
     User B cannot download User A's file.
+    If format=text or format=extracted is specified, returns extracted document text.
     """
+    if not current_user and token:
+        user_info = verify_auth_token(token)
+        if user_info:
+            profile = get_or_create_profile(user_info["id"], user_info["email"], user_info["user_metadata"])
+            if profile.get("is_active", True):
+                current_user = CurrentUser(
+                    id=user_info["id"],
+                    email=profile.get("email") or user_info["email"],
+                    full_name=profile.get("full_name") or "User",
+                    nickname=profile.get("nickname") or "",
+                    role=profile.get("role") or "user",
+                    is_active=True,
+                )
+    if not current_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Please provide a valid Bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     f = user_file_service.get_file(current_user.user_id, file_id)
     if not f:
         raise HTTPException(status_code=404, detail="File not found or access denied.")
+
+    if format in ("text", "extracted"):
+        content_data = document_processing_service.get_extracted_content(
+            user_id=current_user.user_id,
+            file_id=file_id,
+        )
+        if not content_data:
+            raise HTTPException(
+                status_code=404,
+                detail="Extracted content not found or file not yet processed.",
+            )
+        return {"success": True, "data": content_data, "content": content_data}
 
     provider = f.get("storage_provider", "local")
     storage_key = f.get("storage_key", "")
@@ -1092,6 +1138,138 @@ async def delete_file(
         raise HTTPException(status_code=404, detail="File metadata not found.")
     return {"success": True, "message": "File deleted successfully."}
 
+
+# ── Document Processing Endpoints (Task 1.17 Foundation) ─────────────────────
+@app.post("/api/files/{file_id}/process")
+async def process_file(
+    file_id: str,
+    req: Optional[ProcessFileRequest] = Body(None),
+    force: bool = Query(False),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Triggers document processing pipeline for an uploaded file:
+    - Authorizes ownership (canonical MongoDB user_id)
+    - Validates file status & prevents duplicate processing
+    - Detects file type via layered inspection
+    - Extracts text from TXT, PDF, DOCX
+    - Normalizes text content
+    - Persists extracted content and statistics to document_processing_records
+    - Updates file status in user_files
+    """
+    force_processing = force or (req.force if req else False)
+    try:
+        record = document_processing_service.process_file(
+            user_id=current_user.user_id,
+            file_id=file_id,
+            force=force_processing,
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found or access denied.")
+    except Exception as e:
+        logger.error(f"Error processing file {file_id}: {e}")
+        raise HTTPException(status_code=500, detail="Internal error during document processing.")
+
+    safe_data = {
+        "file_id": record.get("file_id"),
+        "processing_status": record.get("processing_status"),
+        "detected_file_type": record.get("detected_file_type"),
+        "page_count": record.get("page_count", 0),
+        "character_count": record.get("character_count", 0),
+        "word_count": record.get("word_count", 0),
+        "extracted_text_size": record.get("extracted_text_size", 0),
+        "processing_version": record.get("processing_version", "1.0.0"),
+        "processing_started_at": record.get("processing_started_at"),
+        "processing_completed_at": record.get("processing_completed_at"),
+        "processing_error": record.get("processing_error"),
+    }
+    return {
+        "success": True,
+        "data": safe_data,
+        "processing": safe_data,
+    }
+
+
+@app.get("/api/files/{file_id}/processing")
+async def get_processing_status(
+    file_id: str,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Retrieves processing status and statistics for an authorized file.
+    Does not expose server stack traces or storage paths.
+    """
+    file_doc = user_file_service.get_file(current_user.user_id, file_id)
+    if not file_doc:
+        raise HTTPException(status_code=404, detail="File not found or access denied.")
+
+    record = document_processing_service.get_record(current_user.user_id, file_id)
+    if not record:
+        data = {
+            "file_id": file_id,
+            "processing_status": "pending",
+            "detected_file_type": file_doc.get("file_extension", ""),
+            "page_count": 0,
+            "character_count": 0,
+            "word_count": 0,
+            "extracted_text_size": 0,
+            "processing_started_at": None,
+            "processing_completed_at": None,
+            "processing_error": None,
+            "has_extracted_content": False,
+        }
+    else:
+        has_text = bool(record.get("extracted_text"))
+        data = {
+            "file_id": file_id,
+            "processing_status": record.get("processing_status", "pending"),
+            "detected_file_type": record.get("detected_file_type", ""),
+            "page_count": record.get("page_count", 0),
+            "character_count": record.get("character_count", 0),
+            "word_count": record.get("word_count", 0),
+            "extracted_text_size": record.get("extracted_text_size", 0),
+            "processing_version": record.get("processing_version", "1.0.0"),
+            "processing_started_at": record.get("processing_started_at"),
+            "processing_completed_at": record.get("processing_completed_at"),
+            "processing_error": record.get("processing_error"),
+            "has_extracted_content": has_text,
+        }
+
+    return {"success": True, "data": data, "processing": data}
+
+
+@app.get("/api/files/{file_id}/extracted-content")
+@app.get("/api/files/{file_id}/text")
+async def get_extracted_content(
+    file_id: str,
+    offset: int = Query(0, ge=0),
+    limit: Optional[int] = Query(None, ge=1, le=50000),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Retrieves normalized extracted text for an authorized user.
+    Enforces strict ownership: User A cannot read User B's document content.
+    Supports pagination & safety limits to prevent memory exhaustion.
+    """
+    file_doc = user_file_service.get_file(current_user.user_id, file_id)
+    if not file_doc:
+        raise HTTPException(status_code=404, detail="File not found or access denied.")
+
+    content_data = document_processing_service.get_extracted_content(
+        user_id=current_user.user_id,
+        file_id=file_id,
+        offset=offset,
+        limit=limit,
+    )
+    if not content_data:
+        raise HTTPException(
+            status_code=404,
+            detail="Extracted content not found or file not yet processed.",
+        )
+
+    return {"success": True, "data": content_data, "content": content_data}
+
+
 def _generate_conversation_title(msg: str) -> str:
     clean = re.sub(r'[\r\n\t]+', ' ', msg).strip()
     words = clean.split()
@@ -1151,6 +1329,7 @@ async def chat(
 
     # Persistent conversation integration
     active_conv_id = req.conversation_id
+    file_context = None
     if current_user:
         conv = None
         if active_conv_id:
@@ -1177,18 +1356,30 @@ async def chat(
             conv["title"] = new_title
 
         attached_files_meta = []
-        if req.file_ids:
-            for fid in req.file_ids:
+        all_fids = req.all_attachment_ids
+        if all_fids:
+            for fid in all_fids:
                 f_doc = user_file_service.get_file(user_id, fid)
-                if f_doc:
-                    if not f_doc.get("conversation_id"):
-                        user_file_service.update_file(user_id, fid, {"conversation_id": active_conv_id})
-                    attached_files_meta.append({
-                        "id": f_doc["id"],
-                        "original_name": f_doc["original_name"],
-                        "size_bytes": f_doc["size_bytes"],
-                        "mime_type": f_doc["mime_type"],
-                    })
+                if not f_doc or f_doc.get("deleted_at"):
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Attachment '{fid}' not found or access denied."
+                    )
+                if not f_doc.get("conversation_id"):
+                    user_file_service.update_file(user_id, fid, {"conversation_id": active_conv_id})
+                attached_files_meta.append({
+                    "id": f_doc["id"],
+                    "original_name": f_doc["original_name"],
+                    "size_bytes": f_doc["size_bytes"],
+                    "mime_type": f_doc["mime_type"],
+                    "file_extension": f_doc.get("file_extension", ""),
+                })
+            from core.services.file_context_builder import file_context_builder
+            file_context = file_context_builder.build_context(
+                user_id=user_id,
+                file_ids=all_fids,
+                user_instruction=msg,
+            )
 
         msg_meta = {}
         if attached_files_meta:
@@ -1213,8 +1404,9 @@ async def chat(
                     memory_service.delete_memory(user_id, target)
         except Exception as f_err:
             logger.warning(f"Error processing forget directive: {f_err}")
-    elif active_conv_id:
-        raise HTTPException(status_code=401, detail="Authentication required to access conversation.")
+    elif active_conv_id or req.all_attachment_ids:
+        raise HTTPException(status_code=401, detail="Authentication required to access conversation or attachments.")
+
 
     try:
         # Check if agent execution is explicitly requested or inferred
@@ -1278,6 +1470,11 @@ async def chat(
             except Exception as agent_err:
                 logger.warning(f"Agent execution encountered error: {agent_err}. Falling back to standard chat.")
 
+        # Auto-infer vision task_type if attachments include images
+        effective_task_type = req.task_type
+        if not effective_task_type and file_context and getattr(file_context, "has_images", False):
+            effective_task_type = "vision"
+
         response = brain.process_input(
             msg, 
             theme_mode=req.theme_mode, 
@@ -1287,7 +1484,8 @@ async def chat(
             user_id=user_id,
             conversation_id=active_conv_id or "",
             model=req.model,
-            task_type=req.task_type,
+            task_type=effective_task_type,
+            file_context=file_context,
         )
 
         # Persist assistant response to conversation
@@ -1349,6 +1547,31 @@ async def chat(
         raise
     except Exception as e:
         logger.error(f"Chat Endpoint Error: {str(e)}")
+        error_msg = str(e)
+        from ai.errors import CapabilityNotSupportedError
+        if isinstance(e, CapabilityNotSupportedError) or "vision-capable AI model" in error_msg:
+            controlled_resp = "I can analyze images, but no vision-capable AI model is currently configured."
+            if current_user and active_conv_id:
+                try:
+                    message_service.create_message(
+                        user_id=user_id,
+                        conversation_id=active_conv_id,
+                        role="assistant",
+                        content=controlled_resp,
+                        message_type="text",
+                    )
+                except Exception:
+                    pass
+            return JSONResponse({
+                "response": controlled_resp,
+                "conversation_id": active_conv_id,
+                "emotion": "concerned",
+                "gesture": "calmGesture",
+                "audio_url": None,
+                "error": "VISION_MODEL_UNAVAILABLE",
+                "retryable": False
+            }, status_code=200)
+
         # Safe fallback: still attempt durable memory extraction from user message
         if current_user:
             try:
@@ -1370,6 +1593,7 @@ async def chat(
             "error": "AI generation error",
             "retryable": True
         }, status_code=200)
+
 
 # ── AI Model Registry & Health Endpoints ─────────────────────────────────────
 @app.get("/api/ai/models")
@@ -1750,6 +1974,7 @@ async def chat_stream(
 
     # Persistent conversation integration
     active_conv_id = req.conversation_id
+    file_context = None
     if current_user:
         conv = None
         if active_conv_id:
@@ -1764,21 +1989,56 @@ async def chat_stream(
             )
             active_conv_id = str(conv["id"])
 
+        attached_files_meta = []
+        all_fids = req.all_attachment_ids
+        if all_fids:
+            for fid in all_fids:
+                f_doc = user_file_service.get_file(user_id, fid)
+                if not f_doc or f_doc.get("deleted_at"):
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Attachment '{fid}' not found or access denied."
+                    )
+                if not f_doc.get("conversation_id"):
+                    user_file_service.update_file(user_id, fid, {"conversation_id": active_conv_id})
+                attached_files_meta.append({
+                    "id": f_doc["id"],
+                    "original_name": f_doc["original_name"],
+                    "size_bytes": f_doc["size_bytes"],
+                    "mime_type": f_doc["mime_type"],
+                    "file_extension": f_doc.get("file_extension", ""),
+                })
+            from core.services.file_context_builder import file_context_builder
+            file_context = file_context_builder.build_context(
+                user_id=user_id,
+                file_ids=all_fids,
+                user_instruction=msg,
+            )
+
+        msg_meta = {}
+        if attached_files_meta:
+            msg_meta["attachments"] = attached_files_meta
+
         message_service.create_message(
             user_id=user_id,
             conversation_id=active_conv_id,
             role="user",
             content=msg,
-            message_type="text",
+            message_type="attachment" if attached_files_meta else "text",
+            metadata=msg_meta,
             client_message_id=req.client_message_id,
         )
-    elif active_conv_id:
-        raise HTTPException(status_code=401, detail="Authentication required to access conversation.")
+    elif active_conv_id or req.all_attachment_ids:
+        raise HTTPException(status_code=401, detail="Authentication required to access conversation or attachments.")
 
     async def event_generator():
         from ai.orchestrator import ai_orchestrator
         from core.services.ai_context_builder import ai_context_builder
         import json
+
+        stream_task_type = req.task_type
+        if file_context and file_context.has_images and not stream_task_type:
+            stream_task_type = "vision"
 
         built_ctx = ai_context_builder.build_context(
             user_input=msg,
@@ -1788,6 +2048,7 @@ async def chat_stream(
             user_name=user_name,
             user_nickname=user_nickname,
             is_live=req.is_live,
+            file_context=file_context,
         )
 
         full_content = []
@@ -1798,7 +2059,7 @@ async def chat_stream(
                 theme_mode=req.theme_mode,
                 model=req.model,
                 is_live=req.is_live,
-                task_type=req.task_type,
+                task_type=stream_task_type,
                 user_id=user_id,
                 conversation_id=active_conv_id or "",
             ):
@@ -1806,6 +2067,7 @@ async def chat_stream(
                     full_content.append(chunk.content)
                     data = json.dumps({"type": "chunk", "content": chunk.content})
                     yield f"data: {data}\n\n"
+
 
             final_text = "".join(full_content)
 

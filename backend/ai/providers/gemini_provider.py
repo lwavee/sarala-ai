@@ -26,7 +26,7 @@ class GeminiAdapter(BaseProviderAdapter):
         self._init_client()
 
     def _init_client(self):
-        if not self.api_key or not self.api_key.startswith("AIzaSy"):
+        if not self.api_key or len(self.api_key.strip()) < 5:
             return
 
         # Attempt modern google.genai SDK first
@@ -51,9 +51,14 @@ class GeminiAdapter(BaseProviderAdapter):
             self.client = None
 
     def validate_configuration(self) -> bool:
-        return bool(self.api_key and self.api_key.startswith("AIzaSy"))
+        return bool(self.api_key and len(self.api_key.strip()) > 5)
 
     def is_available(self) -> bool:
+        if self.client is None:
+            current_key = os.getenv("GEMINI_API_KEY", "")
+            if current_key and (current_key != self.api_key or self.client is None):
+                self.api_key = current_key
+                self._init_client()
         return self.validate_configuration() and (self.client is not None)
 
     def _format_prompt(self, request: AIRequest) -> str:
@@ -64,7 +69,18 @@ class GeminiAdapter(BaseProviderAdapter):
 
         for m in request.messages:
             role = m.get("role", "user")
-            content = m.get("content", "").strip()
+            raw_content = m.get("content", "")
+            if isinstance(raw_content, list):
+                text_pieces = []
+                for p in raw_content:
+                    if isinstance(p, dict) and p.get("type") == "text":
+                        text_pieces.append(str(p.get("text", "")))
+                    elif isinstance(p, str):
+                        text_pieces.append(p)
+                content = " ".join(text_pieces).strip()
+            else:
+                content = str(raw_content or "").strip()
+
             if not content:
                 continue
             r_label = "System" if role == "system" else ("Sarla" if role in ("assistant", "sarla") else "User")
@@ -72,10 +88,11 @@ class GeminiAdapter(BaseProviderAdapter):
 
         return "\n\n".join(parts)
 
+
     def generate(self, request: AIRequest) -> AIResponse:
-        if not self.is_available():
+        if not self.is_available() or self.client is None:
             raise AuthenticationError(
-                "Gemini API key is missing or invalid (must start with 'AIzaSy').",
+                "Gemini API key is missing, invalid, or client failed to initialize.",
                 provider=self.name,
                 model=request.model
             )
@@ -88,7 +105,7 @@ class GeminiAdapter(BaseProviderAdapter):
             content = ""
             total_tokens = 0
 
-            if self.is_new_sdk and hasattr(self.client, "models"):
+            if self.is_new_sdk and self.client and hasattr(self.client, "models"):
                 # New Google GenAI SDK
                 response = self.client.models.generate_content(
                     model=request.model,
@@ -98,12 +115,18 @@ class GeminiAdapter(BaseProviderAdapter):
                     content = response.text or ""
                 if hasattr(response, "usage_metadata") and response.usage_metadata:
                     total_tokens = getattr(response.usage_metadata, "total_token_count", 0) or 0
-            else:
+            elif self.client and hasattr(self.client, "GenerativeModel"):
                 # Legacy GenerativeModel
                 model_instance = self.client.GenerativeModel(request.model)
                 response = model_instance.generate_content(prompt)
                 if response and hasattr(response, "text"):
                     content = response.text or ""
+            else:
+                raise AuthenticationError(
+                    f"Gemini client is not properly initialized for model '{request.model}'.",
+                    provider=self.name,
+                    model=request.model
+                )
 
             duration_ms = (time.time() - start_time) * 1000
 
@@ -129,9 +152,9 @@ class GeminiAdapter(BaseProviderAdapter):
             raise normalize_provider_error(e, provider=self.name, model=request.model)
 
     async def stream(self, request: AIRequest) -> AsyncIterator[AIStreamChunk]:
-        if not self.is_available():
+        if not self.is_available() or self.client is None:
             raise AuthenticationError(
-                "Gemini API key is missing or invalid (must start with 'AIzaSy').",
+                "Gemini API key is missing, invalid, or client failed to initialize.",
                 provider=self.name,
                 model=request.model
             )
@@ -139,7 +162,7 @@ class GeminiAdapter(BaseProviderAdapter):
         prompt = self._format_prompt(request)
 
         try:
-            if self.is_new_sdk and hasattr(self.client, "models"):
+            if self.is_new_sdk and self.client and hasattr(self.client, "models"):
                 stream = self.client.models.generate_content_stream(
                     model=request.model,
                     contents=prompt
@@ -151,7 +174,7 @@ class GeminiAdapter(BaseProviderAdapter):
                             content=text,
                             metadata={"provider": self.name, "model": request.model}
                         )
-            else:
+            elif self.client and hasattr(self.client, "GenerativeModel"):
                 model_instance = self.client.GenerativeModel(request.model)
                 stream = model_instance.generate_content(prompt, stream=True)
                 for chunk in stream:
@@ -161,6 +184,12 @@ class GeminiAdapter(BaseProviderAdapter):
                             content=text,
                             metadata={"provider": self.name, "model": request.model}
                         )
+            else:
+                raise AuthenticationError(
+                    f"Gemini client is not properly initialized for model '{request.model}'.",
+                    provider=self.name,
+                    model=request.model
+                )
 
             yield AIStreamChunk(
                 content="",

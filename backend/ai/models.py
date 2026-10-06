@@ -142,6 +142,63 @@ class ModelRegistry:
             supports_json=True,
             max_output_tokens=8192,
         ))
+        self.register_model(ModelConfig(
+            provider="gemini",
+            model_name="gemini-2.5-flash",
+            display_name="Gemini 2.5 Flash (Google)",
+            capabilities=[
+                ModelCapability.TEXT_GENERATION.value,
+                ModelCapability.STREAMING.value,
+                ModelCapability.VISION.value,
+                ModelCapability.TOOL_CALLING.value,
+                ModelCapability.STRUCTURED_OUTPUT.value,
+                ModelCapability.JSON_OUTPUT.value,
+            ],
+            context_window=1048576,
+            supports_streaming=True,
+            supports_tools=True,
+            supports_vision=True,
+            supports_json=True,
+            max_output_tokens=8192,
+        ))
+        self.register_model(ModelConfig(
+            provider="gemini",
+            model_name="gemini-3.8-flash",
+            display_name="Gemini 3.8 Flash (Google)",
+            capabilities=[
+                ModelCapability.TEXT_GENERATION.value,
+                ModelCapability.STREAMING.value,
+                ModelCapability.VISION.value,
+                ModelCapability.TOOL_CALLING.value,
+                ModelCapability.STRUCTURED_OUTPUT.value,
+                ModelCapability.JSON_OUTPUT.value,
+            ],
+            context_window=1048576,
+            supports_streaming=True,
+            supports_tools=True,
+            supports_vision=True,
+            supports_json=True,
+            max_output_tokens=8192,
+        ))
+        self.register_model(ModelConfig(
+            provider="gemini",
+            model_name="gemini-flash-latest",
+            display_name="Gemini Flash Latest (Google)",
+            capabilities=[
+                ModelCapability.TEXT_GENERATION.value,
+                ModelCapability.STREAMING.value,
+                ModelCapability.VISION.value,
+                ModelCapability.TOOL_CALLING.value,
+                ModelCapability.STRUCTURED_OUTPUT.value,
+                ModelCapability.JSON_OUTPUT.value,
+            ],
+            context_window=1048576,
+            supports_streaming=True,
+            supports_tools=True,
+            supports_vision=True,
+            supports_json=True,
+            max_output_tokens=8192,
+        ))
 
         # 2. Groq LPU Models (High-Speed Inference)
         self.register_model(ModelConfig(
@@ -275,6 +332,24 @@ class ModelRegistry:
         # 5. Mistral Models
         self.register_model(ModelConfig(
             provider="mistral",
+            model_name="pixtral-12b-2409",
+            display_name="Pixtral 12B (Mistral AI Vision)",
+            capabilities=[
+                ModelCapability.TEXT_GENERATION.value,
+                ModelCapability.STREAMING.value,
+                ModelCapability.VISION.value,
+                ModelCapability.TOOL_CALLING.value,
+                ModelCapability.JSON_OUTPUT.value,
+            ],
+            context_window=128000,
+            supports_streaming=True,
+            supports_tools=True,
+            supports_vision=True,
+            supports_json=True,
+            max_output_tokens=4096,
+        ))
+        self.register_model(ModelConfig(
+            provider="mistral",
             model_name="mistral-large-latest",
             display_name="Mistral Large (Mistral AI)",
             capabilities=[
@@ -398,8 +473,8 @@ class ModelRegistry:
             return self._models["openai/gpt-oss-120b"]
 
         # Check if Gemini key exists
-        gemini_key = os.getenv("GEMINI_API_KEY", "")
-        if gemini_key and gemini_key.startswith("AIzaSy") and "gemini-1.5-flash" in self._models:
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if gemini_key and (gemini_key.startswith("AIzaSy") or len(gemini_key) > 5) and "gemini-1.5-flash" in self._models:
             return self._models["gemini-1.5-flash"]
 
         # Check OpenAI key
@@ -420,37 +495,48 @@ class ModelRegistry:
             context_window=1048576,
         )
 
-    def get_fallback_model(self, primary_model: Optional[ModelConfig] = None) -> Optional[ModelConfig]:
+    def get_fallback_model(
+        self,
+        primary_model: Optional[ModelConfig] = None,
+        task_type: Optional[str] = None,
+    ) -> Optional[ModelConfig]:
         """
         Returns a configured fallback model if available and distinct from primary_model.
+        Respects task_type capability constraints (e.g. vision).
         """
         env_fallback = os.getenv("FALLBACK_AI_MODEL")
         if env_fallback and env_fallback in self._models and self._models[env_fallback].enabled:
-            if not primary_model or self._models[env_fallback].model_name != primary_model.model_name:
-                return self._models[env_fallback]
+            m = self._models[env_fallback]
+            if (not primary_model or m.model_name != primary_model.model_name) and (task_type != "vision" or m.supports_vision):
+                return m
 
         fallback_provider = os.getenv("FALLBACK_AI_PROVIDER", "").lower()
         if fallback_provider:
             for m in self._models.values():
                 if m.provider == fallback_provider and m.enabled:
-                    if not primary_model or m.model_name != primary_model.model_name:
+                    if (not primary_model or m.model_name != primary_model.model_name) and (task_type != "vision" or m.supports_vision):
                         return m
 
-        # Automatic fallback order: Groq -> Gemini -> OpenAI -> SiliconFlow
-        order = ["gemini-1.5-flash", "gpt-4o-mini", "openai/gpt-oss-120b", "deepseek-ai/DeepSeek-V2.5"]
+        # Automatic fallback order: Groq -> Gemini -> Mistral -> OpenAI -> SiliconFlow
+        order = ["gemini-1.5-flash", "pixtral-12b-2409", "gpt-4o-mini", "openai/gpt-oss-120b", "mistral-large-latest", "deepseek-ai/DeepSeek-V2.5"]
         for model_id in order:
             if model_id in self._models and self._models[model_id].enabled:
-                if not primary_model or primary_model.model_name != model_id:
+                m = self._models[model_id]
+                if not primary_model or m.model_name != model_id:
+                    if task_type == "vision" and not m.supports_vision:
+                        continue
                     # Only pick fallback if provider key is configured
-                    provider = self._models[model_id].provider
-                    if provider == "gemini" and os.getenv("GEMINI_API_KEY", "").startswith("AIzaSy"):
-                        return self._models[model_id]
+                    provider = m.provider
+                    if provider == "gemini" and (os.getenv("GEMINI_API_KEY", "").startswith("AIzaSy") or len(os.getenv("GEMINI_API_KEY", "").strip()) > 5):
+                        return m
+                    elif provider == "mistral" and os.getenv("MISTRAL_API_KEY"):
+                        return m
                     elif provider == "openai" and os.getenv("OPENAI_API_KEY"):
-                        return self._models[model_id]
+                        return m
                     elif provider == "groq" and os.getenv("GROQ_API_KEY"):
-                        return self._models[model_id]
+                        return m
                     elif provider == "siliconflow" and os.getenv("SILICONFLOW_API_KEY"):
-                        return self._models[model_id]
+                        return m
 
         return None
 

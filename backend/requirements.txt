@@ -21,6 +21,7 @@ gradio_client
 # Audio format conversion for reference audio preprocessing
 pydub
 PyPDF2
+python-docx
 Pillow
 pymongo
 dnspython

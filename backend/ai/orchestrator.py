@@ -57,6 +57,28 @@ class AIOrchestrator:
             return 0
         return max(1, len(text) // 4)
 
+    def _estimate_content_tokens(self, content: Any) -> int:
+        """Estimates tokens for text or multimodal content parts."""
+        if not content:
+            return 0
+        if isinstance(content, str):
+            return self._estimate_tokens(content)
+        if isinstance(content, list):
+            tokens = 0
+            for part in content:
+                if isinstance(part, dict):
+                    ptype = part.get("type")
+                    if ptype == "text":
+                        tokens += self._estimate_tokens(part.get("text", ""))
+                    elif ptype in ("image_url", "image"):
+                        tokens += 1000
+                    else:
+                        tokens += self._estimate_tokens(str(part))
+                else:
+                    tokens += self._estimate_tokens(str(part))
+            return max(1, tokens)
+        return self._estimate_tokens(str(content))
+
     def _validate_request_capabilities(self, request: AIRequest, model_config: ModelConfig):
         """Verifies that requested features are supported by the target model."""
         if request.stream and not model_config.supports_streaming:
@@ -80,6 +102,21 @@ class AIOrchestrator:
                 model=model_config.model_name,
             )
 
+        # Check multimodal vision support
+        has_images = any(
+            isinstance(m.get("content"), list) and any(
+                isinstance(p, dict) and p.get("type") in ("image_url", "image")
+                for p in m.get("content", [])
+            )
+            for m in request.messages
+        )
+        if has_images and not model_config.supports_vision:
+            raise CapabilityNotSupportedError(
+                "I can analyze images, but no vision-capable AI model is currently configured.",
+                provider=model_config.provider,
+                model=model_config.model_name,
+            )
+
     def _validate_context_length(self, request: AIRequest, model_config: ModelConfig):
         """Validates that input context fits within the model's context window."""
         total_tokens = 0
@@ -87,7 +124,7 @@ class AIOrchestrator:
             total_tokens += self._estimate_tokens(request.system_context)
 
         for m in request.messages:
-            total_tokens += self._estimate_tokens(str(m.get("content", "")))
+            total_tokens += self._estimate_content_tokens(m.get("content", ""))
 
         max_out = request.max_output_tokens or model_config.max_output_tokens
         if (total_tokens + max_out) > model_config.context_window:
@@ -108,17 +145,44 @@ class AIOrchestrator:
         Never permits arbitrary endpoints or unauthorized model names.
         """
         if requested_model:
-            return self.registry.validate_model(requested_model)
+            model = self.registry.validate_model(requested_model)
+            if task_type == "vision" and not model.supports_vision:
+                for m in self.registry.list_models():
+                    if m.supports_vision:
+                        adapter = get_provider_adapter(m.provider)
+                        if adapter and adapter.is_available():
+                            return m
+                raise CapabilityNotSupportedError(
+                    "I can analyze images, but no vision-capable AI model is currently configured.",
+                    provider=model.provider,
+                    model=model.model_name,
+                )
+            return model
 
         # Task-type aware default selection if provided
         if task_type == "vision":
+            # Prioritize active vision models: Mistral (Pixtral 12B), Gemini, OpenAI
+            vision_order = ["pixtral-12b-2409", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-1.5-flash", "gpt-4o-mini"]
+            for m_name in vision_order:
+                m = self.registry.get_model(m_name)
+                if m and m.supports_vision:
+                    adapter = get_provider_adapter(m.provider)
+                    if adapter and adapter.is_available():
+                        return m
+
             for m in self.registry.list_models():
                 if m.supports_vision:
                     adapter = get_provider_adapter(m.provider)
                     if adapter and adapter.is_available():
                         return m
+            raise CapabilityNotSupportedError(
+                "I can analyze images, but no vision-capable AI model is currently configured.",
+                provider="none",
+                model="none",
+            )
 
         return self.registry.get_default_model()
+
 
     def generate(self, request: AIRequest) -> AIResponse:
         """
@@ -135,7 +199,19 @@ class AIOrchestrator:
 
         try:
             # 1. Model Resolution & Validation
-            model_config = self.select_model(request.model, task_type=request.metadata.get("task_type"))
+            has_images = any(
+                isinstance(m.get("content"), list) and any(
+                    isinstance(p, dict) and p.get("type") in ("image_url", "image")
+                    for p in m.get("content", [])
+                )
+                for m in request.messages
+            )
+            task_type = request.metadata.get("task_type")
+            if not task_type and has_images:
+                task_type = "vision"
+                request.metadata["task_type"] = "vision"
+
+            model_config = self.select_model(request.model, task_type=task_type)
             request.model = model_config.model_name
             request.provider = model_config.provider
 
@@ -147,7 +223,7 @@ class AIOrchestrator:
             adapter = get_provider_adapter(model_config.provider)
             if not adapter or not adapter.is_available():
                 # Attempt immediate fallback if primary provider key is not configured
-                fallback_config = self.registry.get_fallback_model(model_config)
+                fallback_config = self.registry.get_fallback_model(model_config, task_type=task_type)
                 if fallback_config:
                     logger.info(
                         f"Primary provider '{model_config.provider}' unavailable. Falling back to '{fallback_config.provider}' ({fallback_config.model_name})."
@@ -188,8 +264,12 @@ class AIOrchestrator:
                         break
 
             # 5. Fallback Provider Handling (Reusing the SAME prepared context)
-            fallback_config = self.registry.get_fallback_model(model_config)
-            if fallback_config and last_error and (isinstance(last_error, (TimeoutError, ProviderUnavailableError, RateLimitError)) or getattr(last_error, 'retryable', False)):
+            task_type = request.metadata.get("task_type")
+            fallback_config = self.registry.get_fallback_model(model_config, task_type=task_type)
+            if fallback_config and last_error and (
+                isinstance(last_error, (TimeoutError, ProviderUnavailableError, RateLimitError, ModelUnavailableError, AuthenticationError))
+                or getattr(last_error, 'retryable', False)
+            ):
                 fb_adapter = get_provider_adapter(fallback_config.provider)
                 if fb_adapter and fb_adapter.is_available():
                     error_msg = getattr(last_error, "message", str(last_error))
@@ -231,7 +311,19 @@ class AIOrchestrator:
         request.stream = True
 
         # 1. Model Resolution & Validation
-        model_config = self.select_model(request.model, task_type=request.metadata.get("task_type"))
+        has_images = any(
+            isinstance(m.get("content"), list) and any(
+                isinstance(p, dict) and p.get("type") in ("image_url", "image")
+                for p in m.get("content", [])
+            )
+            for m in request.messages
+        )
+        task_type = request.metadata.get("task_type")
+        if not task_type and has_images:
+            task_type = "vision"
+            request.metadata["task_type"] = "vision"
+
+        model_config = self.select_model(request.model, task_type=task_type)
         request.model = model_config.model_name
         request.provider = model_config.provider
 
@@ -242,7 +334,7 @@ class AIOrchestrator:
         # 3. Provider Resolution
         adapter = get_provider_adapter(model_config.provider)
         if not adapter or not adapter.is_available():
-            fallback_config = self.registry.get_fallback_model(model_config)
+            fallback_config = self.registry.get_fallback_model(model_config, task_type=task_type)
             if fallback_config:
                 logger.info(
                     f"Primary provider '{model_config.provider}' unavailable for streaming. Falling back to '{fallback_config.provider}'."
@@ -437,18 +529,24 @@ class AIOrchestrator:
         Extracts structured chat messages or prompt strings and routes to the selected provider.
         """
         req_id = f"ctx_req_{uuid.uuid4().hex[:12]}"
+        # Auto-infer vision task_type if context contains image parts
+        effective_task_type = task_type
+        if not effective_task_type and built_context:
+            if getattr(built_context, "has_images", False) or getattr(getattr(built_context, "file_context", None), "has_images", False):
+                effective_task_type = "vision"
+
         metadata = {
             "request_id": req_id,
             "user_id": user_id,
             "conversation_id": conversation_id,
             "theme_mode": theme_mode,
             "is_live": is_live,
-            "task_type": task_type or "general_chat",
+            "task_type": effective_task_type or "general_chat",
             "role": role,
         }
 
         # Resolve selected model first
-        target_model = self.select_model(model, task_type=task_type)
+        target_model = self.select_model(model, task_type=effective_task_type)
 
         messages: List[Dict[str, Any]] = []
         system_context: Optional[str] = None
@@ -507,16 +605,21 @@ class AIOrchestrator:
         Yields normalized AIStreamChunk instances.
         """
         req_id = f"stream_ctx_{uuid.uuid4().hex[:12]}"
+        effective_task_type = task_type
+        if not effective_task_type and built_context:
+            if getattr(built_context, "has_images", False) or getattr(getattr(built_context, "file_context", None), "has_images", False):
+                effective_task_type = "vision"
+
         metadata = {
             "request_id": req_id,
             "user_id": user_id,
             "conversation_id": conversation_id,
             "theme_mode": theme_mode,
             "is_live": is_live,
-            "task_type": task_type or "general_chat",
+            "task_type": effective_task_type or "general_chat",
         }
 
-        target_model = self.select_model(model, task_type=task_type)
+        target_model = self.select_model(model, task_type=effective_task_type)
 
         messages: List[Dict[str, Any]] = []
         system_context: Optional[str] = None

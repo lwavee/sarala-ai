@@ -138,6 +138,32 @@ CREATE INDEX IF NOT EXISTS idx_user_files_user_created ON public.user_files(user
 CREATE INDEX IF NOT EXISTS idx_user_files_user_conv ON public.user_files(user_id, conversation_id);
 CREATE INDEX IF NOT EXISTS idx_user_files_user_deleted ON public.user_files(user_id, deleted_at);
 
+-- 6b. DOCUMENT PROCESSING RECORDS TABLE (Task 1.17 Foundation)
+CREATE TABLE IF NOT EXISTS public.document_processing_records (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  file_id UUID NOT NULL REFERENCES public.user_files(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES public.profiles(user_id) ON DELETE CASCADE,
+  processing_status TEXT NOT NULL DEFAULT 'pending',
+  detected_file_type TEXT NOT NULL DEFAULT '',
+  extracted_text TEXT DEFAULT '',
+  extracted_text_size BIGINT DEFAULT 0,
+  page_count INT DEFAULT 0,
+  character_count INT DEFAULT 0,
+  word_count INT DEFAULT 0,
+  processing_error TEXT,
+  processing_version TEXT DEFAULT '1.0.0',
+  processing_started_at TIMESTAMPTZ,
+  processing_completed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
+  CONSTRAINT uq_document_processing_file UNIQUE (file_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_proc_user_id ON public.document_processing_records(user_id);
+CREATE INDEX IF NOT EXISTS idx_doc_proc_file_id ON public.document_processing_records(file_id);
+CREATE INDEX IF NOT EXISTS idx_doc_proc_status ON public.document_processing_records(processing_status);
+CREATE INDEX IF NOT EXISTS idx_doc_proc_created_at ON public.document_processing_records(created_at);
+
 -- 7. TRAINING & KNOWLEDGE TABLES (Global / Shared AI Intelligence)
 CREATE TABLE IF NOT EXISTS public.training_sessions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

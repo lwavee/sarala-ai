@@ -71,6 +71,7 @@ class Brain:
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         model: Optional[str] = None,
         task_type: Optional[str] = None,
+        file_context: Optional[Any] = None,
     ) -> str:
         mode = _normalize_mode(theme_mode)
         text = user_input.strip()
@@ -91,6 +92,35 @@ class Brain:
             if user_nickname and user_nickname.strip().lower() not in ("user", "guest", "anonymous"):
                 self.memory.remember("user_nickname", user_nickname.strip(), user_id="")
 
+        # ---- Multimodal & Document File Understanding Pipeline (Task 1.17) ----
+        if file_context is not None:
+            # Category C: Unsupported Files only
+            if file_context.has_unsupported and not file_context.has_images and not file_context.has_documents:
+                reply = "I can store this file, but I can't analyze this file type yet."
+                self._log("user", user_input)
+                self._log("sarla", reply)
+                return reply
+
+            # Category A: Images require vision-capable model
+            if file_context.has_images and not task_type:
+                task_type = "vision"
+
+            # Execute multimodal / document AI reasoning directly via orchestrator
+            return self._llm_fallback(
+                user_input,
+                domain=None,
+                theme_mode=mode,
+                is_live=is_live,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                conversation_history=conversation_history,
+                user_name=user_name,
+                user_nickname=user_nickname,
+                model=model,
+                task_type=task_type,
+                file_context=file_context,
+            )
+
         # ---- Multi-turn: waiting for name after "mera naam yaad rakh" ----
         if self._awaiting_name:
             self._awaiting_name = False
@@ -102,6 +132,7 @@ class Brain:
             return reply
 
         # ---- Real-Time Time & Date Awareness (Natural Language, Zero Robotic Formatting) ----
+
         text_lower = text.lower()
         time_keywords = ["time kya", "kitna time", "kitne baje", "kitni baji", "kya time", "current time", "what time", "what is the time"]
         date_keywords = ["date kya", "aaj kya date", "kaun sa din", "kon sa din", "today date", "what is today's date", "what date is today", "what is the date"]
@@ -230,6 +261,7 @@ class Brain:
                 user_nickname=user_nickname,
                 model=model,
                 task_type=task_type,
+                file_context=file_context,
             )
 
         # ---- Chat ----
@@ -249,6 +281,7 @@ class Brain:
                         user_nickname=user_nickname,
                         model=model,
                         task_type=task_type,
+                        file_context=file_context,
                     )
 
                 name = self.memory.recall("user_name", user_id=user_id)
@@ -281,6 +314,7 @@ class Brain:
                         user_nickname=user_nickname,
                         model=model,
                         task_type=task_type,
+                        file_context=file_context,
                     )
 
                 # Local responses for short fillers when starting fresh
@@ -334,6 +368,7 @@ class Brain:
                     user_nickname=user_nickname,
                     model=model,
                     task_type=task_type,
+                    file_context=file_context,
                 )
 
         return "Kuch samajh nahi aaya 😅 Dobara bolein?"
@@ -507,6 +542,7 @@ class Brain:
         user_nickname: str = "",
         model: Optional[str] = None,
         task_type: Optional[str] = None,
+        file_context: Optional[Any] = None,
     ) -> str:
         """Build structured, layered AI context using AIContextBuilder and pass to LLM."""
         mode = _normalize_mode(theme_mode)
@@ -556,7 +592,12 @@ class Brain:
             domain=domain,
             rag_context=rag_context if rag_context else None,
             conversation_history=conversation_history,
+            file_context=file_context,
         )
+
+        effective_task_type = task_type
+        if not effective_task_type and file_context and getattr(file_context, "has_images", False):
+            effective_task_type = "vision"
 
         reply = self.llm.get_response(
             user_input,
@@ -565,8 +606,9 @@ class Brain:
             is_live=is_live,
             built_context=built_ctx,
             model=model,
-            task_type=task_type,
+            task_type=effective_task_type,
         )
+
         
         if used_rag:
             pass

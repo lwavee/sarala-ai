@@ -74,17 +74,27 @@ class BuiltContext:
     memories_str: str
     conversation_summary: Optional[str]
     history_messages: List[Dict[str, str]]
-    current_message: Dict[str, str]
+    current_message: Dict[str, Any]
     rag_context: Optional[str] = None
+    file_context: Optional[Any] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
-    def to_chat_messages(self) -> List[Dict[str, str]]:
+    @property
+    def has_images(self) -> bool:
+        if self.file_context and getattr(self.file_context, "has_images", False):
+            return True
+        c = self.current_message.get("content")
+        if isinstance(c, list):
+            return any(isinstance(p, dict) and p.get("type") in ("image_url", "image") for p in c)
+        return False
+
+    def to_chat_messages(self) -> List[Dict[str, Any]]:
         """
         Converts the layered context into standard multi-turn chat messages
         compatible with OpenAI, Groq, Mistral, SiliconFlow, and xAI APIs:
         [{"role": "system", ...}, {"role": "user", ...}, {"role": "assistant", ...}]
         """
-        messages: List[Dict[str, str]] = []
+        messages: List[Dict[str, Any]] = []
 
         # System block consolidates Layer 1, 2, 3, 4, and summary
         system_blocks: List[str] = [self.system_instructions]
@@ -120,7 +130,7 @@ class BuiltContext:
                 api_role = "assistant" if role in ("sarla", "assistant") else ("user" if role == "user" else "system")
                 messages.append({"role": api_role, "content": content})
 
-        # Finally, add the current user message
+        # Finally, add the current user message (which may be multimodal)
         messages.append(self.current_message)
         return messages
 
@@ -157,9 +167,20 @@ class BuiltContext:
                 parts.append("Recent conversation:\n" + "\n".join(history_lines))
 
         current_content = self.current_message.get("content", "")
-        parts.append(f"User: {current_content}")
+        if isinstance(current_content, list):
+            text_pieces = []
+            for p in current_content:
+                if isinstance(p, dict) and p.get("type") == "text":
+                    text_pieces.append(str(p.get("text", "")))
+                elif isinstance(p, str):
+                    text_pieces.append(p)
+            current_str = " ".join(text_pieces).strip()
+        else:
+            current_str = str(current_content or "").strip()
+        parts.append(f"User: {current_str}")
 
         return "\n\n".join(parts)
+
 
     def to_dict(self) -> Dict[str, Any]:
         """Safe dictionary representation for logging, monitoring, and debugging."""
@@ -582,6 +603,7 @@ class AIContextBuilder:
         domain: Optional[str] = None,
         rag_context: Optional[str] = None,
         conversation_history: Optional[List[Dict[str, Any]]] = None,
+        file_context: Optional[Any] = None,
     ) -> BuiltContext:
         """
         Main entry point for Central Context Builder.
@@ -591,8 +613,8 @@ class AIContextBuilder:
         start_time = time.time()
         clean_input = self.sanitize_untrusted_text(user_input, max_chars=4000)
 
-        # Check user-scoped context cache (cache hit when user, conversation, input, and mode match within TTL)
-        if user_id and conversation_id:
+        # Check user-scoped context cache (skip cache if file_context is present)
+        if user_id and conversation_id and not file_context:
             cache_key = f"context:{user_id}:{conversation_id}"
             cached_entry = self._user_context_cache.get(cache_key)
             if cached_entry:
@@ -634,8 +656,14 @@ class AIContextBuilder:
             external_history=conversation_history,
         )
 
-        # 6. Layer 6: Current User Message
-        current_msg = {"role": "user", "content": clean_input}
+        # 6. Layer 6: Current User Message (Multimodal or Text)
+        if file_context is not None:
+            user_content = file_context.get_user_content(clean_input)
+            prompt_summary = file_context.get_text_prompt_summary(clean_input)
+            current_msg = {"role": "user", "content": user_content}
+        else:
+            prompt_summary = clean_input
+            current_msg = {"role": "user", "content": clean_input}
 
         # 7. Apply Token Budget & History Pruning
         final_history, budget_pruned = self._apply_token_budget(
@@ -645,7 +673,7 @@ class AIContextBuilder:
             memories_str=memories_str,
             summary_str=summary,
             history_messages=raw_history,
-            current_message_str=clean_input,
+            current_message_str=prompt_summary,
             rag_str=rag_context,
         )
         total_pruned = initial_pruned + budget_pruned
@@ -653,7 +681,7 @@ class AIContextBuilder:
         # 8. Compute Observability Metrics
         build_duration = (time.time() - start_time) * 1000.0  # ms
         full_text_approx = f"{system_instructions}\n{app_config}\n{pref_str}\n{memories_str}\n{summary or ''}\n" + \
-                           " ".join(m["content"] for m in final_history) + f"\n{clean_input}"
+                           " ".join(m["content"] for m in final_history) + f"\n{prompt_summary}"
         estimated_total_tokens = estimate_tokens(full_text_approx)
 
         metadata = {
@@ -667,7 +695,9 @@ class AIContextBuilder:
             "build_duration_ms": round(build_duration, 2),
             "is_live": is_live,
             "has_summary": bool(summary),
+            "has_attachments": bool(file_context and (file_context.has_images or file_context.has_documents or file_context.has_unsupported)),
         }
+
 
         if self.config.debug_mode:
             logger.info(
@@ -687,6 +717,7 @@ class AIContextBuilder:
             history_messages=final_history,
             current_message=current_msg,
             rag_context=rag_context,
+            file_context=file_context,
             metadata=metadata,
         )
 

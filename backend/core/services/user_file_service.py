@@ -224,6 +224,14 @@ class UserFileService:
         if user_id in self._user_files and file_id in self._user_files[user_id]:
             self._user_files[user_id][file_id]["deleted_at"] = now
             self._user_files[user_id][file_id]["status"] = "deleted"
+
+        # 3. Clean up associated document processing record
+        try:
+            from core.services.document_processing_service import document_processing_service
+            document_processing_service.delete_record(user_id, file_id)
+        except Exception as pe:
+            logger.debug(f"Document processing record cleanup error for file {file_id}: {pe}")
+
         return True
 
 

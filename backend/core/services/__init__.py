@@ -7,6 +7,8 @@ from core.services.memory_service import memory_service, MemoryService
 from core.services.memory_extraction_service import memory_extraction_service, MemoryExtractionService
 from core.services.user_file_service import user_file_service, UserFileService
 from core.services.file_storage_service import file_storage_service, FileStorageService
+from core.services.document_processing_service import document_processing_service, DocumentProcessingService
+from core.services.file_context_builder import file_context_builder, FileContextBuilder, PreparedFileContext
 from core.services.ai_context_builder import ai_context_builder, AIContextBuilder, BuiltContext, ContextConfig, estimate_tokens
 
 __all__ = [
@@ -28,9 +30,15 @@ __all__ = [
     "UserFileService",
     "file_storage_service",
     "FileStorageService",
+    "document_processing_service",
+    "DocumentProcessingService",
+    "file_context_builder",
+    "FileContextBuilder",
+    "PreparedFileContext",
     "ai_context_builder",
     "AIContextBuilder",
     "BuiltContext",
     "ContextConfig",
     "estimate_tokens",
 ]
+

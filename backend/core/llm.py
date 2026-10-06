@@ -224,7 +224,13 @@ class LLMEngine:
             if response and response.content:
                 return response.content
         except Exception as e:
+
+
+            from ai.errors import CapabilityNotSupportedError
+            if isinstance(e, CapabilityNotSupportedError) or "no vision-capable AI model" in str(e):
+                raise e
             logger.warning(f"AIOrchestrator generation error: {e}. Executing mode fallback response...")
+
 
         if mode == "love":
             return "arrey boss, network thoda atak raha hai lagta hai 😅 ek baar dobara bolo na, main yahin hoon!"
