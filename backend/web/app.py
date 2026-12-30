@@ -5,18 +5,23 @@ import json
 import time
 import uuid
 import io
+import asyncio
+import hmac
 import urllib.parse
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Query, HTTPException, Header, Body, UploadFile, File, Form, Depends, Request, Response, status
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from core.brain import Brain
+from ai.models import local_only
+from tools.browser_actions import browser_action, execute_browser_action
+from tools.desktop_actions import desktop_action, launch_desktop_app
 from core.logger import logger
-from core.admin_service import admin_service
+from core.admin_service import MAX_KNOWLEDGE_CHARS, DuplicateKnowledgeDocumentError, admin_service
 from core.supabase_client import supabase_manager
 from core.mongodb_client import mongodb_manager
 from core.auth import (
@@ -148,9 +153,9 @@ class BulkTrainingRequest(BaseModel):
     items: List[TrainingItemRequest]
 
 class IngestKnowledgeRequest(BaseModel):
-    title: str
-    content: str
-    category: str = "general"
+    title: str = Field(min_length=1, max_length=250)
+    content: str = Field(min_length=1, max_length=MAX_KNOWLEDGE_CHARS)
+    category: str = Field(default="general", min_length=1, max_length=80)
 
 class ApproveEngineRequest(BaseModel):
     engine_key: str
@@ -1278,6 +1283,43 @@ def _generate_conversation_title(msg: str) -> str:
     return clean[:35] or "New Conversation"
 
 # ── AI Chat (With In-Memory Voice Streaming & Zero Disk Clutter) ──────────────
+class LocalLaunchRequest(BaseModel):
+    app: Literal["notepad", "calculator"]
+
+
+@app.post("/api/local-desktop/launch")
+def launch_local_desktop_app(body: LocalLaunchRequest, request: Request):
+    token = os.getenv("SARALA_DESKTOP_TOKEN", "")
+    supplied = request.headers.get("authorization", "").encode()
+    loopback = {"127.0.0.1", "::1"}
+    if (
+        not request.client or request.client.host not in loopback
+        or request.url.hostname not in loopback
+        or len(token) < 32
+        or not hmac.compare_digest(supplied, f"Bearer {token}".encode())
+    ):
+        raise HTTPException(status_code=403, detail="The local desktop bridge is unavailable or unauthorized.")
+    try:
+        return launch_desktop_app(body.app)
+    except (OSError, ValueError) as exc:
+        logger.warning("Local desktop launch failed for %s (%s).", body.app, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Windows could not launch the selected application.") from exc
+
+
+class BrowserExecuteRequest(BaseModel):
+    url: str
+    query: str = ""
+    name: str = ""
+
+
+@app.post("/api/browser/execute")
+async def browser_execute_endpoint(body: BrowserExecuteRequest, request: Request):
+    loopback = {"127.0.0.1", "::1"}
+    if not request.client or request.client.host not in loopback or request.url.hostname not in loopback:
+        raise HTTPException(status_code=403, detail="Browser execution is only available on localhost.")
+    return execute_browser_action(url=body.url, query=body.query, name=body.name)
+
+
 @app.post("/chat")
 @app.post("/api/chat")
 async def chat(
@@ -1330,6 +1372,10 @@ async def chat(
     # Persistent conversation integration
     active_conv_id = req.conversation_id
     file_context = None
+    try:
+        action = (browser_action(msg) or desktop_action(msg)) if not req.all_attachment_ids else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if current_user:
         conv = None
         if active_conv_id:
@@ -1410,7 +1456,7 @@ async def chat(
 
     try:
         # Check if agent execution is explicitly requested or inferred
-        if current_user and (req.agent_mode or agent_engine.needs_agent_execution(msg)):
+        if not action and current_user and (req.agent_mode or agent_engine.needs_agent_execution(msg)):
             logger.info(f"Routing request to Agent Planning & Execution Engine for user '{user_id}'.")
             try:
                 run = agent_engine.create_run(
@@ -1475,7 +1521,7 @@ async def chat(
         if not effective_task_type and file_context and getattr(file_context, "has_images", False):
             effective_task_type = "vision"
 
-        response = brain.process_input(
+        response = "Approve the action to continue." if action else brain.process_input(
             msg, 
             theme_mode=req.theme_mode, 
             user_name=user_name, 
@@ -1486,6 +1532,7 @@ async def chat(
             model=req.model,
             task_type=effective_task_type,
             file_context=file_context,
+            allow_desktop_tools=False,
         )
 
         # Persist assistant response to conversation
@@ -1527,7 +1574,8 @@ async def chat(
         
         # In-memory RAM streaming audio URL (Zero disk files created)
         encoded_speech = urllib.parse.quote(cleaned_speech)
-        audio_url = f"/voice/stream?text={encoded_speech}&language=hi"
+        server_voice_enabled = not action and not local_only()
+        audio_url = f"/voice/stream?text={encoded_speech}&language=hi" if server_voice_enabled else None
 
         resp_payload = {
             "response": response,
@@ -1535,6 +1583,8 @@ async def chat(
             "emotion": emotion,
             "gesture": gesture,
             "audio_url": audio_url,
+            "server_voice_enabled": server_voice_enabled,
+            **({"client_action": action} if action else {}),
             "voice_engine": "in_memory_stream"
         }
 
@@ -1548,7 +1598,17 @@ async def chat(
     except Exception as e:
         logger.error(f"Chat Endpoint Error: {str(e)}")
         error_msg = str(e)
-        from ai.errors import CapabilityNotSupportedError
+        from ai.errors import AIError, CapabilityNotSupportedError
+
+        if isinstance(e, AIError) and (e.provider == "ollama" or local_only()):
+            return JSONResponse({
+                "response": e.message,
+                "conversation_id": active_conv_id,
+                "audio_url": None,
+                "error": e.code,
+                "retryable": e.retryable,
+            })
+
         if isinstance(e, CapabilityNotSupportedError) or "vision-capable AI model" in error_msg:
             controlled_resp = "I can analyze images, but no vision-capable AI model is currently configured."
             if current_user and active_conv_id:
@@ -1602,15 +1662,20 @@ async def get_ai_models():
     Returns public catalog of available AI models for frontend selection.
     Sanitized: contains zero secret keys, tokens, or internal URLs.
     """
+    from ai.errors import ModelUnavailableError
     from ai.models import model_registry
+    try:
+        default_model = model_registry.get_default_model().model_name
+    except ModelUnavailableError as e:
+        return JSONResponse(e.to_dict(), status_code=503)
     return JSONResponse({
         "models": model_registry.list_public_models(),
-        "default_model": model_registry.get_default_model().model_name,
+        "default_model": default_model,
     })
 
 
 @app.get("/api/ai/health")
-async def get_ai_health():
+def get_ai_health():
     """Returns AI provider and model health telemetry."""
     from ai.orchestrator import ai_orchestrator
     return JSONResponse(ai_orchestrator.get_health_status())
@@ -2040,6 +2105,7 @@ async def chat_stream(
         if file_context and file_context.has_images and not stream_task_type:
             stream_task_type = "vision"
 
+        rag_context = await asyncio.to_thread(brain.reference_context, msg)
         built_ctx = ai_context_builder.build_context(
             user_input=msg,
             user_id=user_id,
@@ -2048,6 +2114,7 @@ async def chat_stream(
             user_name=user_name,
             user_nickname=user_nickname,
             is_live=req.is_live,
+            rag_context=rag_context or None,
             file_context=file_context,
         )
 
@@ -2095,10 +2162,15 @@ async def chat_stream(
 
         except Exception as err:
             logger.error(f"Stream generation error: {err}")
+            from ai.errors import AIError
+
+            local_error = isinstance(err, AIError) and (
+                err.provider == "ollama" or local_only()
+            )
             err_data = json.dumps({
                 "type": "error",
-                "error": "STREAM_GENERATION_FAILED",
-                "message": "AI stream encountered an error."
+                "error": err.code if local_error else "STREAM_GENERATION_FAILED",
+                "message": err.message if local_error else "AI stream encountered an error.",
             })
             yield f"data: {err_data}\n\n"
 
@@ -2106,14 +2178,21 @@ async def chat_stream(
 
 
 @app.post("/api/chat/upload")
-async def chat_upload_file(file: UploadFile = File(...), category: str = Form("general")):
-    """Handles PDF/TXT/Image file uploads from chat, extracts text, and stores in knowledge chunks."""
+async def chat_upload_file(
+    file: UploadFile = File(...),
+    category: str = Form("general", min_length=1, max_length=80),
+    admin: CurrentUser = Depends(get_current_admin),
+):
+    """Import an approved file into the shared knowledge base."""
     try:
         content = ""
         ext = file.filename.split(".")[-1].lower() if file.filename else ""
         
         # Read file bytes
-        file_bytes = await file.read()
+        max_bytes = 5 * 1024 * 1024
+        file_bytes = await file.read(max_bytes + 1)
+        if len(file_bytes) > max_bytes:
+            raise HTTPException(status_code=413, detail="Knowledge uploads are limited to 5 MiB.")
         
         if ext == "pdf":
             try:
@@ -2134,8 +2213,8 @@ async def chat_upload_file(file: UploadFile = File(...), category: str = Form("g
                 img = Image.open(io.BytesIO(file_bytes))
                 content = str(pytesseract.image_to_string(img))
             except Exception as e:
-                logger.warning(f"Image OCR failed: {e}")
-                content = "Image content could not be extracted automatically."
+                logger.warning("Knowledge image OCR failed (%s).", type(e).__name__)
+                raise HTTPException(status_code=422, detail="Image text could not be extracted.") from e
         else:
             return JSONResponse({"success": False, "error": f"Unsupported file format: {ext}"})
             
@@ -2143,20 +2222,35 @@ async def chat_upload_file(file: UploadFile = File(...), category: str = Form("g
             return JSONResponse({"success": False, "error": "No extractable text found in file."})
             
         # Send to admin_service to chunk and store permanently
-        title = file.filename or "Uploaded Document"
-        result = admin_service.ingest_document(title=title, content=content, category=category)
+        title = sanitize_filename(file.filename or "Uploaded Document")
+        admin_service.ingest_document(
+            title=title, content=content, category=category, created_by=admin.id, source_filename=title
+        )
         
         return JSONResponse({
             "success": True, 
             "message": f"Successfully memorized {file.filename}.",
             "details": f"Extracted {len(content)} characters and saved permanently."
         })
+    except HTTPException:
+        raise
+    except DuplicateKnowledgeDocumentError as e:
+        return JSONResponse({"success": False, "error": str(e)}, status_code=409)
+    except ValueError as e:
+        return JSONResponse({"success": False, "error": str(e)}, status_code=422)
+    except RuntimeError as e:
+        return JSONResponse({"success": False, "error": str(e)}, status_code=503)
     except Exception as e:
-        logger.error(f"File upload error: {str(e)}")
-        return JSONResponse({"success": False, "error": str(e)}, status_code=500)
+        logger.error("Knowledge upload failed (%s).", type(e).__name__)
+        return JSONResponse({"success": False, "error": "Knowledge upload could not be processed."}, status_code=422)
 
 # ── In-Memory Streaming Voice Endpoints (Zero Disk Writes) ──────────────────
-@app.get("/voice/stream")
+def require_server_voice():
+    if local_only():
+        raise HTTPException(status_code=503, detail="Cloud speech synthesis is disabled in local-only mode.")
+
+
+@app.get("/voice/stream", dependencies=[Depends(require_server_voice)])
 async def voice_stream_get(text: str = Query(...), language: str = "hi"):
     """Streams audio chunks directly from RAM to browser without writing any file to disk."""
     if not text.strip():
@@ -2174,7 +2268,7 @@ class StreamAudioRequest(BaseModel):
     text: str
     language: str = "hi"
 
-@app.post("/voice/stream")
+@app.post("/voice/stream", dependencies=[Depends(require_server_voice)])
 async def voice_stream_post(req: StreamAudioRequest):
     """Streams audio chunks directly from RAM to browser without writing any file to disk."""
     if not req.text.strip():
@@ -2191,13 +2285,15 @@ async def voice_stream_post(req: StreamAudioRequest):
 @app.get("/voice/health")
 async def voice_health():
     """Health check for Sarala voice system."""
+    if local_only():
+        return JSONResponse({"provider": None, "model_loaded": False, "status": "disabled"})
     try:
         status = get_voice_health()
     except Exception as e:
         status = {
             "provider": "streaming_ram",
             "error": str(e),
-            "model_loaded": True,
+            "model_loaded": False,
             "device": "in_memory",
         }
     return JSONResponse(status)
@@ -2208,7 +2304,7 @@ class VoiceSynthesizeRequest(BaseModel):
     engine: str = "auto"
     provider: Optional[str] = None
 
-@app.post("/voice/synthesize")
+@app.post("/voice/synthesize", dependencies=[Depends(require_server_voice)])
 async def voice_synthesize(req: VoiceSynthesizeRequest):
     """Direct voice synthesis with fallback to in-memory streaming."""
     txt = req.text.strip()
@@ -2312,7 +2408,16 @@ async def ingest_knowledge_document(
     admin: CurrentUser = Depends(get_current_admin)
 ):
     """Ingest large knowledge document and chunk for Big Data RAG (Admin only)."""
-    result = admin_service.ingest_document(title=req.title, content=req.content, category=req.category)
+    try:
+        result = admin_service.ingest_document(
+            title=req.title, content=req.content, category=req.category, created_by=admin.id
+        )
+    except DuplicateKnowledgeDocumentError as e:
+        return JSONResponse({"success": False, "error": str(e)}, status_code=409)
+    except ValueError as e:
+        return JSONResponse({"success": False, "error": str(e)}, status_code=422)
+    except RuntimeError as e:
+        return JSONResponse({"success": False, "error": str(e)}, status_code=503)
     return JSONResponse(result)
 
 @app.get("/api/admin/stats")
