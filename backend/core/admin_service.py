@@ -1,16 +1,27 @@
 import os
+import hashlib
 import json
 import uuid
 import time
 import logging
+import re
+import textwrap
 from typing import Dict, Any, List, Optional, cast
 from postgrest import CountMethod
+from postgrest.exceptions import APIError
 from core.supabase_client import supabase_manager
 
 logger = logging.getLogger("sarala.admin_service")
 
 LOCAL_TRAINING_CACHE = os.path.join(os.path.dirname(__file__), "..", "learning", "training_items_cache.json")
 LOCAL_KNOWLEDGE_CACHE = os.path.join(os.path.dirname(__file__), "..", "learning", "knowledge_cache.json")
+MAX_KNOWLEDGE_CHARS = 200_000
+MAX_KNOWLEDGE_CHUNK_CHARS = 1_200
+
+
+class DuplicateKnowledgeDocumentError(ValueError):
+    """The shared knowledge base already contains the submitted text."""
+
 
 class AdminService:
     """
@@ -271,19 +282,33 @@ class AdminService:
                 logger.warning(f"Failed to query knowledge_documents from Supabase: {e}")
         return []
 
-    def ingest_document(self, title: str, content: str, category: str = "general") -> Dict[str, Any]:
+    def ingest_document(
+        self, title: str, content: str, category: str = "general", *,
+        created_by: Optional[str] = None, source_filename: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Split large document into semantic chunks and store in Supabase knowledge_chunks table.
         """
+        title = title.strip()
+        content = content.strip()
+        if not title or not content or len(content) > MAX_KNOWLEDGE_CHARS:
+            raise ValueError("Knowledge requires a title and between 1 and 200,000 text characters.")
+        raw_chunks = [
+            chunk.strip()
+            for paragraph in re.split(r"\n\s*\n", content)
+            for chunk in textwrap.wrap(paragraph, MAX_KNOWLEDGE_CHUNK_CHARS, replace_whitespace=False)
+            if chunk.strip()
+        ]
         doc_id = str(uuid.uuid4())
-        raw_chunks = [c.strip() for c in content.split("\n\n") if len(c.strip()) > 30]
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
         doc_record = {
             "id": doc_id,
             "title": title.strip(),
             "category": category.strip().lower(),
-            "source_filename": f"{title.lower().replace(' ', '_')}.md",
+            "source_filename": source_filename,
+            "created_by": created_by,
+            "content_digest": hashlib.sha256(content.encode("utf-8")).hexdigest(),
             "total_chunks": len(raw_chunks),
             "file_size_bytes": len(content.encode("utf-8")),
             "created_at": now,
@@ -293,8 +318,7 @@ class AdminService:
         chunks_to_insert = []
         for idx, chunk_text in enumerate(raw_chunks):
             # Extract keywords for indexation
-            import re
-            keywords = list(set(re.findall(r'\b[a-zA-Z\u0900-\u097F]{4,}\b', chunk_text.lower())))[:15]
+            keywords = list(dict.fromkeys(re.findall(r'[a-zA-Z\u0900-\u097F]{4,}', chunk_text.lower())))[:15]
             chunks_to_insert.append({
                 "id": str(uuid.uuid4()),
                 "document_id": doc_id,
@@ -306,20 +330,20 @@ class AdminService:
                 "created_at": now
             })
 
-        if self.supabase.is_connected:
-            try:
-                doc_tbl = self.supabase.table("knowledge_documents")
-                chunk_tbl = self.supabase.table("knowledge_chunks")
-                if doc_tbl is not None:
-                    doc_tbl.insert(doc_record).execute()
-                if chunk_tbl is not None:
-                    # Insert chunks in batches
-                    for i in range(0, len(chunks_to_insert), 50):
-                        batch = chunks_to_insert[i:i + 50]
-                        chunk_tbl.insert(batch).execute()
-                logger.info(f"Ingested document '{title}' with {len(chunks_to_insert)} chunks to Supabase.")
-            except Exception as e:
-                logger.error(f"Error ingesting knowledge document to Supabase: {e}")
+        if not self.supabase.is_connected or self.supabase.client is None:
+            raise RuntimeError("Knowledge storage is unavailable.")
+        try:
+            self.supabase.client.rpc(
+                "ingest_knowledge_document", {"document": doc_record, "chunks": chunks_to_insert}
+            ).execute()
+        except APIError as exc:
+            if exc.code == "23505" and "uq_knowledge_documents_content_digest" in (exc.message or ""):
+                raise DuplicateKnowledgeDocumentError("This text is already in the shared knowledge base.") from exc
+            logger.error("Knowledge persistence failed (PostgREST code %s).", exc.code)
+            raise RuntimeError("Knowledge could not be saved.") from exc
+        except Exception as exc:
+            logger.error("Knowledge persistence failed (%s).", type(exc).__name__)
+            raise RuntimeError("Knowledge could not be saved.") from exc
 
         return {
             "success": True,
@@ -329,8 +353,11 @@ class AdminService:
 
     def search_knowledge_chunks(self, query: str, limit: int = 3) -> List[Dict[str, Any]]:
         """Search knowledge_chunks and training_items using keywords for RAG context."""
-        import re
-        query_words = list(set(re.findall(r'\b[a-zA-Z\u0900-\u097F]{4,}\b', query.lower())))
+        query_words = sorted(
+            dict.fromkeys(re.findall(r"[a-zA-Z\u0900-\u0963]{4,}", query.lower())),
+            key=len,
+            reverse=True,
+        )
         results = []
         
         if not query_words:
@@ -347,14 +374,20 @@ class AdminService:
                         res = chunk_tbl.select("*").or_(or_cond).limit(limit).execute()
                         if res and res.data:
                             data = cast(List[Dict[str, Any]], res.data)
-                            results.extend([{"type": "document", "content": c["content"], "title": c.get("metadata", {}).get("title", "")} for c in data])
+                            results.extend({
+                                "type": "document",
+                                "content": c["content"],
+                                "title": (c.get("metadata") or {}).get("title", ""),
+                                "document_id": c.get("document_id"),
+                                "chunk_index": c.get("chunk_index"),
+                            } for c in data)
 
                 # 2. Search Training Items
                 train_tbl = self.supabase.table("training_items")
                 if train_tbl is not None:
                     or_cond = ",".join([f"prompt_pattern.ilike.%{w}%,target_response.ilike.%{w}%" for w in query_words[:3]])
                     if or_cond:
-                        res = train_tbl.select("*").or_(or_cond).limit(limit).execute()
+                        res = train_tbl.select("*").eq("is_active", True).or_(or_cond).limit(limit).execute()
                         if res and res.data:
                             data = cast(List[Dict[str, Any]], res.data)
                             results.extend([{"type": "fact", "content": c["target_response"], "title": c["topic"]} for c in data])

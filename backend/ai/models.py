@@ -4,6 +4,7 @@ Decouples providers, models, capabilities, and parameters from API endpoints.
 """
 
 import os
+import re
 from enum import Enum
 from typing import Optional, List, Dict, Any, Set
 from pydantic import BaseModel, Field
@@ -91,6 +92,15 @@ class AIStreamChunk(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
+def validate_local_model_name(model: str) -> str:
+    if (
+        not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)?(?::[\w.-]+)?", model, re.ASCII)
+        or model.lower().endswith((":cloud", "-cloud"))
+    ):
+        raise ValueError("Ollama model configuration must identify an installed local model.")
+    return model
+
+
 class ModelRegistry:
     """
     Centralized Model Registry and Allowlist for Sarala AI.
@@ -103,6 +113,17 @@ class ModelRegistry:
 
     def _init_default_catalog(self):
         """Populates the registry with known models across currently supported providers."""
+        local_model = os.getenv("SARALA_OLLAMA_MODEL", "").strip()
+        if local_model:
+            local_model = validate_local_model_name(local_model)
+            self.register_model(ModelConfig(
+                provider="ollama",
+                model_name=f"ollama/{local_model}",
+                display_name=f"{local_model} (Local Ollama)",
+                capabilities=[ModelCapability.TEXT_GENERATION.value, ModelCapability.STREAMING.value],
+                context_window=4096,
+                supports_json=False,
+            ))
         # 1. Google Gemini Models
         self.register_model(ModelConfig(
             provider="gemini",
@@ -409,7 +430,7 @@ class ModelRegistry:
     def get_model(self, model_name: str) -> Optional[ModelConfig]:
         """Returns model configuration by name if registered and enabled."""
         config = self._models.get(model_name)
-        if config and config.enabled:
+        if config and config.enabled and provider_allowed(config.provider):
             return config
         return None
 
@@ -426,7 +447,7 @@ class ModelRegistry:
 
     def list_models(self) -> List[ModelConfig]:
         """Returns all enabled registered models."""
-        return [m for m in self._models.values() if m.enabled]
+        return [m for m in self._models.values() if m.enabled and provider_allowed(m.provider)]
 
     def list_public_models(self) -> List[Dict[str, Any]]:
         """
@@ -457,6 +478,12 @@ class ModelRegistry:
         2. First available model from configured default provider
         3. Groq default -> Gemini default -> OpenAI default
         """
+        local_model = next((m for m in self.list_models() if m.provider == "ollama"), None)
+        if local_only():
+            if local_model:
+                return local_model
+            raise ModelUnavailableError("Local-only inference requires SARALA_OLLAMA_MODEL.")
+
         env_model = os.getenv("DEFAULT_AI_MODEL")
         if env_model and env_model in self._models and self._models[env_model].enabled:
             return self._models[env_model]
@@ -467,6 +494,9 @@ class ModelRegistry:
             for m in self._models.values():
                 if m.provider == default_provider and m.enabled:
                     return m
+
+        if local_model:
+            return local_model
 
         # Check if Groq key exists (fastest response)
         if os.getenv("GROQ_API_KEY") and "openai/gpt-oss-120b" in self._models:
@@ -504,9 +534,11 @@ class ModelRegistry:
         Returns a configured fallback model if available and distinct from primary_model.
         Respects task_type capability constraints (e.g. vision).
         """
+        if local_only() or (primary_model and primary_model.provider == "ollama"):
+            return None
+
         env_fallback = os.getenv("FALLBACK_AI_MODEL")
-        if env_fallback and env_fallback in self._models and self._models[env_fallback].enabled:
-            m = self._models[env_fallback]
+        if env_fallback and (m := self.get_model(env_fallback)):
             if (not primary_model or m.model_name != primary_model.model_name) and (task_type != "vision" or m.supports_vision):
                 return m
 
@@ -539,6 +571,14 @@ class ModelRegistry:
                         return m
 
         return None
+
+
+def local_only() -> bool:
+    return os.getenv("SARALA_LOCAL_ONLY", "").strip().lower() in {"1", "true", "yes"}
+
+
+def provider_allowed(provider: str) -> bool:
+    return provider == "ollama" or not local_only()
 
 
 # Global singleton registry

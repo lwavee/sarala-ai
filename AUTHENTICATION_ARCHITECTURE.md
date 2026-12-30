@@ -233,3 +233,12 @@ Required production environment variables:
 | `SUPABASE_SERVICE_ROLE_KEY` | Backend administrative database key | Backend Only (NEVER IN BROWSER) |
 | `NEXT_PUBLIC_SUPABASE_URL` | Public endpoint for static assets | Frontend |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Public anon key for public assets | Frontend |
+
+Configure a stable `SESSION_SECRET` for sessions that survive restarts and work
+across backend workers. Unconfigured instances use a randomly generated
+process-local signing key.
+
+Optional administrator provisioning requires both `ADMIN_DEFAULT_EMAIL` and
+`ADMIN_DEFAULT_PASSWORD`. Provisioning creates a new account in MongoDB and
+preserves the canonical ID, role, credentials, and active status of any
+existing account.

@@ -226,7 +226,11 @@ class LLMEngine:
         except Exception as e:
 
 
-            from ai.errors import CapabilityNotSupportedError
+            from ai.errors import AIError, CapabilityNotSupportedError
+            from ai.models import local_only
+
+            if isinstance(e, AIError) and (e.provider == "ollama" or local_only()):
+                raise
             if isinstance(e, CapabilityNotSupportedError) or "no vision-capable AI model" in str(e):
                 raise e
             logger.warning(f"AIOrchestrator generation error: {e}. Executing mode fallback response...")

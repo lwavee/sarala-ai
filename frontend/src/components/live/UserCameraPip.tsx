@@ -21,6 +21,7 @@ export default function UserCameraPip({
   const [hasPermission, setHasPermission] = useState<boolean>(true);
 
   useEffect(() => {
+    let cancelled = false;
     const startCamera = async () => {
       if (!isCameraOn) {
         if (streamRef.current) {
@@ -38,12 +39,17 @@ export default function UserCameraPip({
           video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
           audio: false,
         });
+        if (cancelled) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
         }
         setHasPermission(true);
       } catch (err) {
+        if (cancelled) return;
         console.warn("Camera access warning:", err);
         setHasPermission(false);
       }
@@ -52,6 +58,7 @@ export default function UserCameraPip({
     startCamera();
 
     return () => {
+      cancelled = true;
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
         streamRef.current = null;

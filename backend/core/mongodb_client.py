@@ -33,7 +33,7 @@ AUTH_SECRET = (
     os.getenv("SESSION_SECRET")
     or os.getenv("AUTH_SECRET")
     or os.getenv("SECRET_KEY")
-    or "sarala_secure_auth_session_secret_key_prod_verified"
+    or secrets.token_urlsafe(48)
 )
 
 
@@ -175,92 +175,12 @@ class MockMongoCollection:
                     self._docs[email].update(update["$set"])
 
 
-class PersistentLocalMongoCollection:
-    """
-    Persistent, thread-safe, file-backed local MongoDB collection fallback.
-    Ensures user registration, login, and authentication remain fully functional
-    even when MongoDB Atlas is unreachable (e.g. IP whitelist / network restrictions).
-    """
-    def __init__(self, file_path: Optional[str] = None):
-        if file_path is None:
-            base_dir = os.path.join(os.path.dirname(__file__), "..", "storage")
-            os.makedirs(base_dir, exist_ok=True)
-            file_path = os.path.join(base_dir, "auth_users.json")
-        self.file_path = os.path.abspath(file_path)
-        self._docs: Dict[str, Dict[str, Any]] = {}
-        self._load()
-
-    def _load(self):
-        if os.path.exists(self.file_path):
-            try:
-                with open(self.file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        self._docs = data
-                    elif isinstance(data, list):
-                        for item in data:
-                            if isinstance(item, dict):
-                                k = (item.get("email") or str(item.get("user_id") or uuid.uuid4())).lower().strip()
-                                self._docs[k] = item
-            except Exception as e:
-                logger.error(f"Error loading persistent auth users from {self.file_path}: {e}")
-
-    def _save(self):
-        try:
-            os.makedirs(os.path.dirname(self.file_path), exist_ok=True)
-            tmp_path = self.file_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(self._docs, f, indent=2)
-            if os.path.exists(self.file_path):
-                os.replace(tmp_path, self.file_path)
-            else:
-                os.rename(tmp_path, self.file_path)
-        except Exception as e:
-            logger.error(f"Error persisting auth users to {self.file_path}: {e}")
-
-    def create_index(self, keys, **kwargs):
-        pass
-
-    def insert_one(self, doc: Dict[str, Any]):
-        key = (doc.get("email") or str(uuid.uuid4())).lower().strip()
-        self._docs[key] = dict(doc)
-        self._save()
-
-    def find_one(self, query: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        if not query:
-            return None
-        if "email" in query:
-            return self._docs.get(str(query["email"]).lower().strip())
-        if "$or" in query:
-            for branch in query["$or"]:
-                res = self.find_one(branch)
-                if res:
-                    return res
-            return None
-        for key in ("user_id", "id"):
-            if key in query:
-                target = str(query[key])
-                for d in self._docs.values():
-                    if str(d.get("user_id")) == target or str(d.get("id")) == target:
-                        return dict(d)
-        return None
-
-    def update_one(self, query: Dict[str, Any], update: Dict[str, Any]):
-        target = self.find_one(query)
-        if target:
-            email = (target.get("email") or "").lower().strip()
-            if email and email in self._docs:
-                if "$set" in update:
-                    self._docs[email].update(update["$set"])
-                self._save()
-
-
 class MongoDBManager:
     """
     Centralized MongoDB Atlas Authentication & User Identity Authority.
     MongoDB Atlas is the primary authentication authority in Sarala AI.
     All user credentials, password hashes, salts, sessions, roles, and canonical UUIDs reside here.
-    Includes a resilient persistent local collection fallback when Atlas cannot be reached.
+    Authenticated operations require the authoritative collection to be reachable.
     """
     def __init__(self):
         self.client: Optional[Any] = None
@@ -293,87 +213,72 @@ class MongoDBManager:
         self.uri = os.getenv("MONGODB_URI", "").strip().strip('"').strip("'")
         self.db_name = os.getenv("MONGODB_DB_NAME", "sarala_ai").strip().strip('"').strip("'")
 
-        # 1. Attempt connection to MongoDB Atlas if URI is provided
-        if HAS_PYMONGO and MongoClient is not None and self.uri:
-            try:
-                import certifi
-                client = MongoClient(
-                    self.uri,
-                    tlsCAFile=certifi.where(),
-                    serverSelectionTimeoutMS=2000,
-                    connectTimeoutMS=2000,
-                )
-                # Verify connectivity with ping
-                client.admin.command("ping")
-                db = client[self.db_name]
-                users = db["users"]
-                # Ensure unique indexes on email and canonical user_id
-                users.create_index([("email", ASCENDING)], unique=True)
-                users.create_index([("user_id", ASCENDING)], unique=True)
-                users.create_index([("id", ASCENDING)], unique=True)
-                self.client = client
-                self.db = db
-                self.users = users
-                self._is_connected = True
-                logger.info(f"Connected to MongoDB Atlas ({self.db_name}) successfully.")
-                self._seed_default_admin()
-                return
-            except Exception as e:
-                logger.warning(
-                    f"Unable to connect to MongoDB Atlas ({e}). "
-                    "Activating persistent local authentication fallback for seamless operation."
-                )
-
-        # 2. Activate resilient persistent local storage fallback
         self.client = None
         self.db = None
-        self.users = PersistentLocalMongoCollection()
+        self.users = None
+        self._is_connected = False
+        if not HAS_PYMONGO or MongoClient is None or not self.uri:
+            logger.info("MongoDB Atlas authentication is unavailable.")
+            return
+
+        client = None
+        try:
+            import certifi
+            client = MongoClient(
+                self.uri,
+                tlsCAFile=certifi.where(),
+                serverSelectionTimeoutMS=2000,
+                connectTimeoutMS=2000,
+            )
+            client.admin.command("ping")
+            db = client[self.db_name]
+            users = db["users"]
+            for field in ("email", "user_id", "id"):
+                users.create_index([(field, ASCENDING)], unique=True)
+        except Exception as exc:
+            if client is not None:
+                client.close()
+            logger.warning("MongoDB Atlas authentication connection failed (%s).", type(exc).__name__)
+            return
+
+        self.client = client
+        self.db = db
+        self.users = users
         self._is_connected = True
-        logger.info("Persistent local authentication storage is active (backend/storage/auth_users.json).")
+        logger.info("Connected to MongoDB Atlas authentication.")
         self._seed_default_admin()
 
     def _seed_default_admin(self):
-        """Ensures the primary admin account is initialized in MongoDB with secure hash."""
-        if not self.is_connected or self.users is None:
+        """Provision a new admin only when explicitly configured."""
+        email = os.getenv("ADMIN_DEFAULT_EMAIL", "").strip().lower()
+        password = os.getenv("ADMIN_DEFAULT_PASSWORD", "")
+        if not email or not password or not self.is_connected:
             return
-        admin_email = "loharavee@gmail.com"
+
         try:
-            existing = self.users.find_one({"email": admin_email})
-            admin_pwd = os.getenv("ADMIN_DEFAULT_PASSWORD", "Sarala@7880")
-            salt, pwd_hash = hash_password(admin_pwd)
-            if not existing:
-                admin_doc = {
-                    "user_id": "00000000-0000-0000-0000-000000000001",
-                    "id": "00000000-0000-0000-0000-000000000001",
-                    "email": admin_email,
-                    "password_hash": pwd_hash,
+            if self.users.find_one({"email": email}):
+                return
+            admin_id = str(uuid.uuid4())
+            salt, password_hash = hash_password(password)
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self.users.update_one(
+                {"email": email},
+                {"$setOnInsert": {
+                    "user_id": admin_id,
+                    "id": admin_id,
+                    "email": email,
+                    "password_hash": password_hash,
                     "password_salt": salt,
-                    "name": "naveen panchal",
-                    "full_name": "naveen panchal",
-                    "nickname": "Avee",
+                    "full_name": "Administrator",
                     "role": "admin",
                     "is_active": True,
-                    "is_naveen": True,
-                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                }
-                self.users.insert_one(admin_doc)
-                logger.info(f"Seeded default administrator ({admin_email}) in MongoDB Atlas.")
-            else:
-                # Ensure admin rights, canonical user_id and active status are preserved
-                self.users.update_one(
-                    {"email": admin_email},
-                    {"$set": {
-                        "user_id": "00000000-0000-0000-0000-000000000001",
-                        "id": "00000000-0000-0000-0000-000000000001",
-                        "role": "admin",
-                        "is_active": True,
-                        "is_naveen": True,
-                        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                    }}
-                )
-        except Exception as e:
-            logger.error(f"Error seeding default admin in MongoDB Atlas: {e}")
+                    "created_at": now,
+                    "updated_at": now,
+                }},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.warning("MongoDB admin provisioning failed (%s).", type(exc).__name__)
 
     def register_user(
         self,

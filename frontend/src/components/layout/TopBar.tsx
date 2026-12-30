@@ -10,6 +10,7 @@ import { useAuth } from "@/context/AuthContext";
 export default function TopBar({ onOpenMobileSidebar }: { onOpenMobileSidebar: () => void }) {
   const pathname = usePathname();
   const [activeMode, setActiveMode] = useState<SaralaModeId>("normal");
+  const [localInferenceReady, setLocalInferenceReady] = useState<boolean | null>(null);
   const { user, profile, isAuthenticated, loading, logout } = useAuth();
 
   const greetingName = isAuthenticated 
@@ -31,6 +32,39 @@ export default function TopBar({ onOpenMobileSidebar }: { onOpenMobileSidebar: (
       window.removeEventListener("sarla_theme_changed", handleModeChange);
       window.removeEventListener("sarla_mode_changed", handleModeChange);
       window.removeEventListener("storage", handleModeChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8008";
+    let checking = false;
+    const checkLocalInference = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const response = await fetch(`${apiUrl}/api/ai/health`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("Inference health unavailable");
+        const health = await response.json();
+        if (!controller.signal.aborted) {
+          setLocalInferenceReady(health.local_only === true ? health.providers?.ollama === true : null);
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setLocalInferenceReady((prior) => prior === null ? null : false);
+        }
+      } finally {
+        checking = false;
+      }
+    };
+    void checkLocalInference();
+    const timer = window.setInterval(checkLocalInference, 30_000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
     };
   }, []);
 
@@ -66,6 +100,11 @@ export default function TopBar({ onOpenMobileSidebar }: { onOpenMobileSidebar: (
         <h1 className="text-sm sm:text-base font-bold tracking-tight text-[var(--theme-text-primary)] truncate max-w-[140px] sm:max-w-none">
           {getPageTitle()}
         </h1>
+        {localInferenceReady !== null && (
+          <span className="rounded-full border border-[var(--border-color)] px-2 py-1 text-xs leading-tight text-[var(--theme-text-secondary)]">
+            {localInferenceReady ? "Local text AI" : "Local model offline"}
+          </span>
+        )}
       </div>
 
       <div className="flex items-center gap-2 sm:gap-3.5 shrink-0">
@@ -110,14 +149,14 @@ export default function TopBar({ onOpenMobileSidebar }: { onOpenMobileSidebar: (
           <div className="text-[10px] text-[var(--theme-text-secondary)] font-mono px-1.5 py-0.5 rounded-md bg-[var(--surface-button)] border border-[var(--border-subtle)] shadow-2xs">Ctrl K</div>
         </div>
 
-        {/* Global Live 3D Trigger */}
+        {/* Global Live Sarala trigger */}
         <button 
           onClick={() => window.dispatchEvent(new CustomEvent("sarla_open_live"))}
           className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 min-h-[38px] rounded-full bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 active:scale-95 border border-[var(--accent)]/30 text-[var(--accent)] transition-all text-xs font-semibold cursor-pointer shadow-2xs"
-          title="Start Live 3D Video Call"
+          title="Open Live Sarala"
         >
           <Video size={15} />
-          <span className="hidden sm:inline">Live 3D</span>
+          <span className="hidden sm:inline">Live Sarala</span>
         </button>
 
         {/* Notifications Bell */}

@@ -37,7 +37,7 @@ export default function LiveStatus({
     switch (connectionStatus) {
       case "connected":
         return {
-          text: "1080p HD",
+          text: "Connected",
           dotColor: "bg-emerald-400 animate-pulse",
           textColor: "text-emerald-400",
         };
@@ -100,7 +100,7 @@ export default function LiveStatus({
             ? "Listening to you..."
             : avatarState === "thinking"
             ? "Sarala is thinking..."
-            : "Video Call Connected"}
+            : "Ready"}
         </span>
       </div>
 
@@ -133,9 +133,9 @@ export default function LiveStatus({
 
         <button
           onClick={onClose}
-          aria-label="Exit video call"
+          aria-label="Exit Live Sarala"
           className="p-2 rounded-full bg-red-600/30 hover:bg-red-600 text-red-200 hover:text-white transition-all border border-red-500/50 cursor-pointer"
-          title="End Video Call"
+          title="Exit Live Sarala"
         >
           <X size={18} />
         </button>

@@ -5,6 +5,7 @@ python-dotenv
 python-multipart
 pytesseract
 requests
+httpx
 google-genai
 google-generativeai
 openai

@@ -20,6 +20,7 @@ from ai.models import (
     AIStreamChunk,
     AIUsage,
     ModelCapability,
+    local_only,
 )
 from ai.errors import (
     AIError,
@@ -225,6 +226,8 @@ class AIOrchestrator:
                 # Attempt immediate fallback if primary provider key is not configured
                 fallback_config = self.registry.get_fallback_model(model_config, task_type=task_type)
                 if fallback_config:
+                    self._validate_request_capabilities(request, fallback_config)
+                    self._validate_context_length(request, fallback_config)
                     logger.info(
                         f"Primary provider '{model_config.provider}' unavailable. Falling back to '{fallback_config.provider}' ({fallback_config.model_name})."
                     )
@@ -284,6 +287,8 @@ class AIOrchestrator:
                     fallback_req.metadata["original_model"] = model_config.model_name
 
                     try:
+                        self._validate_request_capabilities(fallback_req, fallback_config)
+                        self._validate_context_length(fallback_req, fallback_config)
                         fb_response = fb_adapter.generate(fallback_req)
                         fb_response.metadata["fallback_used"] = True
                         fb_response.metadata["original_provider"] = model_config.provider
@@ -336,6 +341,8 @@ class AIOrchestrator:
         if not adapter or not adapter.is_available():
             fallback_config = self.registry.get_fallback_model(model_config, task_type=task_type)
             if fallback_config:
+                self._validate_request_capabilities(request, fallback_config)
+                self._validate_context_length(request, fallback_config)
                 logger.info(
                     f"Primary provider '{model_config.provider}' unavailable for streaming. Falling back to '{fallback_config.provider}'."
                 )
@@ -662,11 +669,15 @@ class AIOrchestrator:
     def get_health_status(self) -> Dict[str, Any]:
         """Returns health status of configured models and providers without expensive network calls."""
         provider_status = list_available_providers()
-        default_model = self.registry.get_default_model()
+        try:
+            default_model = self.registry.get_default_model()
+        except ModelUnavailableError:
+            default_model = None
         return {
             "status": "healthy" if any(provider_status.values()) else "degraded",
-            "default_model": default_model.model_name,
-            "default_provider": default_model.provider,
+            "default_model": default_model.model_name if default_model else None,
+            "default_provider": default_model.provider if default_model else None,
+            "local_only": local_only(),
             "providers": provider_status,
             "total_registered_models": len(self.registry.list_models()),
         }

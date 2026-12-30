@@ -55,9 +55,17 @@ class Brain:
         self.llm = LLMEngine()
         self.knowledge = knowledge_engine
         self.learning = LearningEngine()
-        self.knowledge.load_all_documents()
-        self.knowledge.index_documents()
         self._awaiting_name = False  # Multi-turn state flag
+
+    def reference_context(self, user_input: str) -> str:
+        """Collect bounded reference text without turning it into instructions."""
+        blocks = self.knowledge.search(user_input)
+        for result in admin_service.search_knowledge_chunks(user_input, limit=2):
+            title = result.get("title") or "Shared knowledge"
+            index = result.get("chunk_index")
+            source = f"{title}, section {index + 1}" if isinstance(index, int) else title
+            blocks.append(f"Source: {source}\n{result['content'][:1_200]}")
+        return "\n---\n".join(blocks)[:4_800]
 
     def process_input(
         self,
@@ -72,6 +80,7 @@ class Brain:
         model: Optional[str] = None,
         task_type: Optional[str] = None,
         file_context: Optional[Any] = None,
+        allow_desktop_tools: bool = True,
     ) -> str:
         mode = _normalize_mode(theme_mode)
         text = user_input.strip()
@@ -195,6 +204,8 @@ class Brain:
                 return "Theek hai, phir milenge! Take care 👋😊"
             if action == "empty":
                 return "Kuch boliye na 🤗"
+            if not allow_desktop_tools:
+                return "Send the computer action as a separate chat instruction so Sarala can ask for approval."
 
             target = intent.get("target")
             # Execute Tools
@@ -548,28 +559,8 @@ class Brain:
         mode = _normalize_mode(theme_mode)
         self._log("user", user_input)
 
-        # ── RAG: Search for technical knowledge and Supabase chunks ────────
-        rag_context = ""
-        used_rag = False
-        
-        # 1. Search local knowledge engine
-        if domain:
-            results = self.knowledge.search(user_input)
-            if results:
-                rag_context += "\nTechnical Reference Knowledge:\n" + "\n---\n".join(results)
-                used_rag = True
-                
-        # 2. Search Supabase (Documents & Training Facts)
-        try:
-            supabase_results = admin_service.search_knowledge_chunks(user_input, limit=4)
-            if supabase_results:
-                rag_context += "\nSupabase Memory & Documents:\n"
-                for res in supabase_results:
-                    title_prefix = f"[{res['title']}] " if res.get('title') else ""
-                    rag_context += f"- {title_prefix}{res['content']}\n"
-                used_rag = True
-        except Exception as e:
-            logger.debug(f"Error in RAG retrieval: {e}")
+        rag_context = self.reference_context(user_input)
+        used_rag = bool(rag_context)
 
         # ── Learning: Retrieve user-taught facts ──────────────
         learned_facts = self.learning.retrieve(user_input)
@@ -610,9 +601,7 @@ class Brain:
         )
 
         
-        if used_rag:
-            pass
-        elif domain:
+        if domain and not used_rag:
             reply = "Main general knowledge se bata rahi hoon... \n\n" + reply
 
         self._log("sarla", reply)

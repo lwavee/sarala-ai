@@ -13,7 +13,7 @@ import uuid
 import requests
 from typing import Dict, Any, List, Optional
 
-BASE_URL = "http://127.0.0.1:8008"
+BASE_URL = os.getenv("SARALA_QA_BASE_URL", "http://127.0.0.1:8008").rstrip("/")
 
 # Test results collector
 test_results: List[Dict[str, Any]] = []
@@ -72,6 +72,10 @@ def record_test(
         issues.append(issue)
 
 def run_all_qa_tests():
+    qa_admin_email = os.environ["SARALA_QA_ADMIN_EMAIL"]
+    qa_admin_password = os.environ["SARALA_QA_ADMIN_PASSWORD"]
+    qa_user_email = os.environ["SARALA_QA_USER_EMAIL"]
+    qa_user_password = os.environ["SARALA_QA_USER_PASSWORD"]
     print("===================================================================")
     print("SARALA AI — TASK 1.10 COMPREHENSIVE END-TO-END QA SUITE")
     print("===================================================================")
@@ -95,12 +99,8 @@ def run_all_qa_tests():
         if mongo_ok:
             record_test("ENV-002", "environment", "MongoDB Atlas Live Connectivity", "PASS", "mongodb_connected=true", "mongodb_connected=true", duration_ms=dt)
         else:
-            record_test("ENV-002", "environment", "MongoDB Atlas Live Connectivity", "PARTIAL", "mongodb_connected=true", 
-                        "mongodb_connected=false (TLS handshake alert on Windows; local fallback active)", 
-                        severity="MEDIUM",
-                        evidence=["MongoDB Atlas reported SSL: TLSV1_ALERT_INTERNAL_ERROR during startup", "Local users.json fallback active"],
-                        root_cause="MongoDB Atlas cluster requires specific SSL/TLS cipher or IP whitelist for Windows OpenSSL environment.",
-                        recommended_fix="Check MongoDB Atlas IP access list and TLS version parameters in MONGODB_URI.")
+            record_test("ENV-002", "environment", "MongoDB Atlas Live Connectivity", "FAIL",
+                        "mongodb_connected=true", "mongodb_connected=false", severity="HIGH")
 
         # Check Supabase connection status
         supa_ok = data.get("supabase_connected", False)
@@ -119,7 +119,7 @@ def run_all_qa_tests():
     token_a = None
     user_a_id = None
     t0 = time.time()
-    r = requests.post(f"{BASE_URL}/api/login", json={"email": "loharavee@gmail.com", "password": "Sarala@7880"})
+    r = requests.post(f"{BASE_URL}/api/login", json={"email": qa_admin_email, "password": qa_admin_password})
     dt = (time.time() - t0) * 1000
     if r.status_code == 200 and r.json().get("success"):
         data = r.json()
@@ -131,7 +131,7 @@ def run_all_qa_tests():
 
     # Test B: Login Wrong Password
     t0 = time.time()
-    r = requests.post(f"{BASE_URL}/api/login", json={"email": "loharavee@gmail.com", "password": "DefinitelyWrongPassword!99"})
+    r = requests.post(f"{BASE_URL}/api/login", json={"email": qa_admin_email, "password": "DefinitelyWrongPassword!99"})
     dt = (time.time() - t0) * 1000
     if r.status_code in (400, 401) or (r.status_code == 200 and not r.json().get("success")):
         record_test("AUTH-002", "authentication", "Login Invalid Password Rejection", "PASS", "Authentication rejected without token", f"Rejected: {r.text[:80]}", duration_ms=dt)
@@ -168,7 +168,7 @@ def run_all_qa_tests():
     # Login User B (Standard User) for User Isolation Tests
     token_b = None
     user_b_id = None
-    r_b = requests.post(f"{BASE_URL}/api/login", json={"email": "user_1790719235@example.com", "password": "UserPass123"})
+    r_b = requests.post(f"{BASE_URL}/api/login", json={"email": qa_user_email, "password": qa_user_password})
     if r_b.status_code == 200 and r_b.json().get("success"):
         token_b = r_b.json().get("token")
         user_b_id = r_b.json().get("user", {}).get("id")

@@ -12,6 +12,8 @@ import { MarkdownMessage } from "@/components/chat/MarkdownMessage";
 import { ImageAttachment } from "@/components/chat/ImageAttachment";
 import { FileAttachment } from "@/components/chat/FileAttachment";
 import { MessageActions } from "@/components/chat/MessageActions";
+import { BrowserAction, type BrowserActionRequest } from "@/components/chat/BrowserAction";
+import { DesktopAction, type DesktopActionRequest } from "@/components/chat/DesktopAction";
 
 export interface AttachmentItem {
   id?: string;
@@ -29,6 +31,7 @@ export interface Message {
   attachments?: AttachmentItem[];
   attachment?: AttachmentItem;
   isStreaming?: boolean;
+  clientAction?: BrowserActionRequest | DesktopActionRequest;
 }
 
 function ChatbotContent() {
@@ -316,7 +319,7 @@ function ChatbotContent() {
     }
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(cleaned);
-    const voices = window.speechSynthesis.getVoices();
+    const voices = window.speechSynthesis.getVoices().filter((voice) => voice.localService);
     const femaleVoice = voices.find(v => 
       v.name.includes("Swara") || 
       v.name.includes("Neerja") || 
@@ -326,7 +329,13 @@ function ChatbotContent() {
       v.lang.includes("en-IN")
     ) || voices.find(v => v.name.includes("Female")) || voices[0];
 
-    if (femaleVoice) utterance.voice = femaleVoice;
+    if (!femaleVoice) {
+      setIsSpeaking(false);
+      setIsVoiceLoading(false);
+      setSpeakingMessageId(null);
+      return;
+    }
+    utterance.voice = femaleVoice;
     utterance.pitch = 1.05;
     utterance.rate = 1.0;
     utterance.onstart = () => { setIsSpeaking(true); setIsVoiceLoading(false); if (msgId) setSpeakingMessageId(msgId); };
@@ -723,7 +732,8 @@ function ChatbotContent() {
       const sarlaMessage: Message = { 
         id: sarlaMsgId, 
         role: "sarla", 
-        text: responseText 
+        text: responseText,
+        clientAction: data.client_action,
       };
       
       const updatedMessages = [...newMessages, sarlaMessage];
@@ -734,7 +744,13 @@ function ChatbotContent() {
 
       // Play audio response via in-memory stream if voice enabled
       if (isVoiceEnabled) {
-        speakText(responseText, data.audio_url, sarlaMsgId);
+        if (data.server_voice_enabled === false) {
+          stopSpeaking();
+          const cleaned = cleanTextForSpeech(responseText);
+          if (cleaned) fallbackBrowserSpeech(cleaned, sarlaMsgId);
+        } else {
+          speakText(responseText, data.audio_url, sarlaMsgId);
+        }
       }
     } catch (error) {
       console.error(error);
@@ -863,11 +879,11 @@ function ChatbotContent() {
           <button
             onClick={() => window.dispatchEvent(new CustomEvent("sarla_open_live"))}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl glass-button text-[var(--theme-text-primary)] text-xs font-semibold transition-all shadow-2xs cursor-pointer"
-            title="Start Live 3D Video Call"
-            aria-label="Start Live 3D Video Call"
+            title="Open Live Sarala"
+            aria-label="Open Live Sarala"
           >
             <Video size={14} className="text-[var(--accent)]" />
-            <span className="hidden sm:inline">Live 3D</span>
+            <span className="hidden sm:inline">Live Sarala</span>
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse"></span>
           </button>
 
@@ -980,6 +996,9 @@ function ChatbotContent() {
                   ) : (
                     <MarkdownMessage content={msg.text} />
                   )}
+
+                  {msg.clientAction?.kind === "browser_navigation" && <BrowserAction action={msg.clientAction} />}
+                  {msg.clientAction?.kind === "desktop_launch" && <DesktopAction action={msg.clientAction} />}
 
                   {/* Actions Bar */}
                   {msg.role === "sarla" ? (

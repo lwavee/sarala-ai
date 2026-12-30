@@ -343,6 +343,47 @@ python backend/test_dual_database.py
 
 ---
 
+## Local text inference
+
+Run Ollama on the same machine as the backend at its default loopback address.
+Disable Ollama cloud features with `OLLAMA_NO_CLOUD=1` in the Ollama process
+environment, or set `disable_ollama_cloud` in its server configuration and
+restart Ollama. See the [Ollama local FAQ](https://docs.ollama.com/faq).
+
+Set `SARALA_OLLAMA_MODEL` in the backend environment to the exact name of an
+installed local model, then restart Sarala. The model is listed as
+`ollama/<model-name>` and becomes the default for text unless
+`DEFAULT_AI_MODEL` or `DEFAULT_AI_PROVIDER` selects another model.
+Set `SARALA_LOCAL_ONLY=1` to disable all other language-model providers in
+Sarala's orchestrator and turn off server-side cloud speech synthesis. Requests
+that explicitly select a cloud model then fail. Browser speech playback can use
+an installed system voice in this mode.
+
+The Ollama adapter supports text chat and streaming with a 4,096-token context
+window. Local inference does not provide offline authentication, cloud database
+access, speech synthesis, or image analysis.
+
+Shared Knowledge Base ingestion requires
+[`012_atomic_knowledge_ingestion.sql`](backend/migrations/012_atomic_knowledge_ingestion.sql)
+and a backend Supabase service role. The migration preserves legacy documents
+and adds atomic writes and exact-text deduplication for new documents.
+
+To enable semantic search over approved local Markdown and text files, set
+`SARALA_OLLAMA_EMBEDDING_MODEL` to an installed local embedding model. Files
+are loaded from `backend/knowledge` or `SARALA_KNOWLEDGE_DIR` on startup.
+The local index is reused across restarts and rebuilt when the content or
+model weights change. Keyword retrieval remains available without embeddings.
+
+### Local browser and Windows actions
+
+Chat can prepare YouTube and Google navigation for approval. Approval opens a
+new browser tab, and the destination site reports its own loading errors.
+
+On the Windows guest preview, run `pwsh -File scripts/start-local-preview.ps1`
+with the workspace's existing Python environment, frontend dependencies, and
+portable Ollama runtime installed. The launcher enables the loopback bridge
+for Notepad and Calculator with a temporary server-to-server credential.
+
 ## 📄 License
 
 This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.

@@ -172,7 +172,7 @@ export function useLiveSession({
       const utterance = new SpeechSynthesisUtterance(cleaned);
       activeUtteranceRef.current = utterance;
 
-      const voices = window.speechSynthesis.getVoices();
+      const voices = window.speechSynthesis.getVoices().filter((voice) => voice.localService);
       const femaleVoice =
         voices.find(
           (v) =>
@@ -186,9 +186,12 @@ export function useLiveSession({
         voices.find((v) => v.name.includes("Female")) ||
         voices[0];
 
-      if (femaleVoice) {
-        utterance.voice = femaleVoice;
+      if (!femaleVoice) {
+        activeUtteranceRef.current = null;
+        setAvatarState("idle");
+        return;
       }
+      utterance.voice = femaleVoice;
 
       utterance.pitch = 1.05;
       utterance.rate = 1.0;

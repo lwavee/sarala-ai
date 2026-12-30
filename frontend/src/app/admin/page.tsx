@@ -399,7 +399,7 @@ export default function AdminPage() {
             >
               <div className="flex items-center gap-2.5">
                 <BookOpen size={16} className={activeTab === "knowledge" ? "text-indigo-400" : "text-slate-400"} />
-                <span>Knowledge Base (Big Data)</span>
+                <span>Shared Knowledge</span>
               </div>
               <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 font-mono">
                 {knowledgeDocs.length}
@@ -701,9 +701,9 @@ export default function AdminPage() {
           {activeTab === "knowledge" && (
             <div className="space-y-6 animate-fade-in">
               <div className="pb-4 border-b border-white/10">
-                <h1 className="text-xl sm:text-2xl md:text-3xl font-extrabold text-white">Big Data Knowledge Ingestion</h1>
+                <h1 className="text-xl sm:text-2xl md:text-3xl font-extrabold text-white">Shared Knowledge Base</h1>
                 <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                  Upload large technical documents, manuals, or transcripts. The engine splits them into semantic chunks in Supabase.
+                  Add approved reference text that Sarala can retrieve in any conversation.
                 </p>
               </div>
 
@@ -719,6 +719,7 @@ export default function AdminPage() {
                     <input
                       type="text"
                       value={docTitle}
+                      maxLength={250}
                       onChange={(e) => setDocTitle(e.target.value)}
                       placeholder="e.g. Next.js 15 Server Actions Guide"
                       className="w-full bg-slate-900 border border-white/10 rounded-xl px-3.5 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
@@ -745,15 +746,16 @@ export default function AdminPage() {
                   <textarea
                     rows={5}
                     value={docContent}
+                    maxLength={200_000}
                     onChange={(e) => setDocContent(e.target.value)}
-                    placeholder="Paste full text, code snippets, or book chapters here..."
+                    placeholder="Paste approved Markdown or plain text"
                     className="w-full bg-slate-900 border border-white/10 rounded-xl p-3 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
                     required
                   />
                 </div>
 
                 {ingestFeedback && (
-                  <div className="p-3 rounded-xl bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs">
+                  <div role="status" className={`p-3 rounded-xl border text-xs ${ingestFeedback.startsWith("Error:") ? "bg-red-500/15 border-red-500/30 text-red-200" : "bg-emerald-500/20 border-emerald-500/30 text-emerald-300"}`}>
                     {ingestFeedback}
                   </div>
                 )}
@@ -763,7 +765,7 @@ export default function AdminPage() {
                   disabled={isIngesting}
                   className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-pink-600 hover:from-indigo-500 hover:to-pink-500 text-white text-xs font-bold transition-all shadow-md cursor-pointer disabled:opacity-50"
                 >
-                  {isIngesting ? "Chunking & Storing in Supabase..." : "Ingest & Chunk Document"}
+                  {isIngesting ? "Saving…" : "Add Document"}
                 </button>
               </form>
 

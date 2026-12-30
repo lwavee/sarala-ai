@@ -37,6 +37,7 @@ import base64
 import hmac
 import hashlib
 import uuid
+from unittest.mock import patch
 
 # Ensure backend root is in sys.path
 backend_dir = os.path.dirname(os.path.abspath(__file__))
@@ -46,6 +47,7 @@ if backend_dir not in sys.path:
 from fastapi.testclient import TestClient
 from web.app import app, check_login_rate_limit, reset_login_rate_limit
 from core.mongodb_client import (
+    MongoDBManager,
     mongodb_manager,
     hash_password,
     verify_password,
@@ -418,6 +420,11 @@ def run_all_tests():
     h_data = r.json()
     assert_eq(h_data["database"]["mongodb"], "disconnected", "TEST 20: Health reports MongoDB disconnected")
     assert_eq(h_data["authentication"]["status"], "unavailable", "TEST 20: Health reports authentication unavailable")
+
+    with patch.dict(os.environ, {"MONGODB_URI": ""}):
+        disconnected = MongoDBManager()
+    assert_eq(disconnected.is_connected, False, "Unconfigured MongoDB stays disconnected")
+    assert_eq(disconnected.users, None, "Unconfigured MongoDB creates no local auth collection")
 
     # Restore MongoDB mock connection for remaining checks
     mongodb_manager.set_test_collection(mock_coll)

@@ -30,8 +30,9 @@ function LiveSessionContent({
   userNickname?: string;
 }) {
   const [isUploaderOpen, setIsUploaderOpen] = useState<boolean>(false);
-  const [isCameraOn, setIsCameraOn] = useState<boolean>(true);
+  const [isCameraOn, setIsCameraOn] = useState<boolean>(false);
   const [isChatOpen, setIsChatOpen] = useState<boolean>(false);
+  const [show3D, setShow3D] = useState(false);
   const [reloadKey, setReloadKey] = useState<number>(0);
 
   const {
@@ -94,21 +95,28 @@ function LiveSessionContent({
       {/* Center Video Call Screen Layout */}
       <div className="flex-1 w-full min-h-0 flex flex-col items-center justify-center z-20 overflow-hidden relative my-1">
         {/* Full Screen 3D Interactive Sarala Avatar */}
-        <div className="absolute inset-0 z-0">
+        <div className="absolute inset-x-0 top-0 bottom-14 z-0">
           <LiveAvatar
             key={reloadKey}
             avatarState={avatarState}
             audioAmplitude={audioAmplitude}
             emotion={emotion}
+            show3D={show3D}
+            onToggle3D={() => setShow3D((current) => !current)}
             onAvatarClick={toggleListening}
           />
         </div>
 
         {/* User Webcam Picture-in-Picture Stream */}
-        <UserCameraPip
-          isCameraOn={isCameraOn}
-          onToggleCamera={() => setIsCameraOn((prev) => !prev)}
-        />
+        {isCameraOn && (
+          <div className="absolute top-2 right-2 z-30">
+            <UserCameraPip
+              isCameraOn={isCameraOn}
+              isMicOn={avatarState === "listening"}
+              onToggleCamera={() => setIsCameraOn(false)}
+            />
+          </div>
+        )}
 
         {/* Real-Time Live Speech Subtitles / Captions (Centered Bottom Overlay) */}
         <div className="absolute bottom-1 inset-x-0 z-20 px-2 sm:px-4 pointer-events-auto">
@@ -146,6 +154,7 @@ function LiveSessionContent({
         onClose={() => setIsUploaderOpen(false)}
         onAvatarUpdated={() => {
           setReloadKey((prev) => prev + 1);
+          setShow3D(true);
         }}
       />
     </div>

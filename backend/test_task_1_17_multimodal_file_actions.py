@@ -26,7 +26,7 @@ import json
 import base64
 import zipfile
 from typing import Dict, Any, List
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 from PIL import Image
 from fastapi.testclient import TestClient
 
@@ -45,7 +45,6 @@ from core.services import (
     ai_context_builder,
 )
 from ai.models import AIResponse, AIUsage, model_registry
-from ai.errors import CapabilityNotSupportedError
 
 client = TestClient(app)
 
@@ -76,7 +75,11 @@ def make_test_docx(text: str) -> bytes:
 
 
 
-def run_tests():
+@patch("ai.orchestrator.get_provider_adapter")
+def run_tests(provider_factory):
+    # Keep real capability selection and request assembly while the test mock
+    # supplies model output. Report provider readiness without credentials.
+    provider_factory.return_value.is_available.return_value = True
     total_tests = 0
     passed_tests = 0
 
@@ -195,8 +198,6 @@ def run_tests():
     # Mock the central AI orchestrator generate method to verify the request payload
     captured_requests = []
     from ai.orchestrator import ai_orchestrator
-
-    orig_generate = ai_orchestrator.generate
 
     def mock_generate(req):
         captured_requests.append(req)
@@ -440,7 +441,7 @@ def run_tests():
     check("Non-existent attachment ID returns HTTP 404", resp_fake.status_code == 404)
 
     # Vision capability fallback test
-    with patch.object(ai_orchestrator, "select_model", side_effect=CapabilityNotSupportedError("I can analyze images, but no vision-capable AI model is currently configured.", provider="none", model="none")):
+    with patch("ai.orchestrator.get_provider_adapter", return_value=None):
         resp_no_vision = client.post(
             "/api/chat",
             headers=headers_a,
